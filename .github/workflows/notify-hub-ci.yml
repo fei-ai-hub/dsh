@@ -1,0 +1,90 @@
+name: notify-hub-ci
+run-name: "notify-hub-ci ${{ github.event_name == 'pull_request' && format('PR #{0}', github.event.pull_request.number) || format('{0}@{1}', github.ref_name, github.sha) }}"
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plugins/notify-hub/**'
+      - '.github/workflows/notify-hub-ci.yml'
+      - 'scripts/**'
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  # Cancel superseded PR runs, but let every default-branch push CI finish so a
+  # release commit cannot lose its required push run to a later merge.
+  group: notify-hub-ci-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: notify-hub
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect plugin changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=false
+          if git diff --name-only "${BASE_SHA}...${HEAD_SHA}" | grep -Eq '^(plugins/notify-hub/|\.github/workflows/notify-hub-ci\.yml$|scripts/)'; then
+            changed=true
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Validate release PR metadata
+        if: steps.changes.outputs.changed == 'true' && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'release')
+        env:
+          EVENT_PATH: ${{ github.event_path }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_plugin_release_pr.py \
+            --plugin notify-hub \
+            --event "$EVENT_PATH" \
+            --output-version /tmp/release-version
+          python3 scripts/check_plugin_version.py \
+            --plugin notify-hub \
+            --version "$(cat /tmp/release-version)"
+
+      - name: Set up Node.js
+        if: steps.changes.outputs.changed == 'true'
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26.15.1"
+          cache: npm
+          cache-dependency-path: plugins/notify-hub/package-lock.json
+
+      - name: Install dependencies
+        if: steps.changes.outputs.changed == 'true'
+        working-directory: plugins/notify-hub
+        run: npm ci
+
+      - name: Audit dependencies
+        if: steps.changes.outputs.changed == 'true'
+        working-directory: plugins/notify-hub
+        run: npm audit --audit-level=high
+
+      - name: Run smoke tests
+        if: steps.changes.outputs.changed == 'true'
+        working-directory: plugins/notify-hub
+        run: npm test
+
+      - name: Test release scripts
+        if: steps.changes.outputs.changed == 'true'
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'

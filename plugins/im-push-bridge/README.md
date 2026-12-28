@@ -1,5 +1,7 @@
 # IM 推送桥（im-push-bridge）
 
+当前版本：`v0.1.0`。
+
 把其他进程的消息推进已接入 DSH-IM 的聊天（例如微信 wechat-pf）的本地 HTTP 桥。
 
 - **强依赖**：`@xmanrui/dsh-im`（提供 Host 的 `dshIm` 投递服务）
