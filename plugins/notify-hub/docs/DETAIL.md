@@ -23,7 +23,7 @@
 
 ## 配置
 
-配置位于插件行 `notify-hub`（`@local/notify-hub`）。四个字段均为顶层 `.volatile()` 字段，在 Plugins 页保存后立即生效，无需重启插件。
+配置位于插件行 `notify-hub`（`@fei-ai-hub/dsh-notify-hub`）。四个字段均为顶层 `.volatile()` 字段，在 Plugins 页保存后立即生效，无需重启插件。
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|

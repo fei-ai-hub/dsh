@@ -1,11 +1,11 @@
 window.__ModuleLoader__.load({
-  id: '@local/notify-hub',
+  id: '@fei-ai-hub/dsh-notify-hub',
   factory(require) {
     const React = require('react')
     const h = React.createElement
     const NS = 'notifyHub'
     const SLOT = 'plugins.row.config'
-    const ROW_KEY = '@local/notify-hub#notify-hub'
+    const ROW_KEY = '@fei-ai-hub/dsh-notify-hub#notify-hub'
 
     const en = {
       summary: 'notify-hub configuration',

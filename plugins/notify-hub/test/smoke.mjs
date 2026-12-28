@@ -1496,7 +1496,7 @@ function routeResponse() {
 // ---------------------------------------------------------------------------
 {
   const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(packageJson.name, '@local/notify-hub')
+  assert.equal(packageJson.name, '@fei-ai-hub/dsh-notify-hub')
   assert.equal(packageJson.type, 'module')
   assert.equal(packageJson.dsh.bundle.patch, './cordis.patch.yml')
   assert.equal(packageJson.dsh.client.platform, 'web')
@@ -1515,7 +1515,7 @@ function routeResponse() {
 
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   assert.match(patch, /id:\s*notify-hub/)
-  assert.match(patch, /name:\s*'@local\/notify-hub'/)
+  assert.match(patch, /name:\s*'@fei-ai-hub\/dsh-notify-hub'/)
   for (const field of ['baseUrl', 'sendKey', 'timeoutSeconds', 'maxRetries']) {
     assert.match(patch, new RegExp(`${field}:`))
   }
@@ -1544,7 +1544,7 @@ function routeResponse() {
     },
   }
   vm.runInNewContext(source, sandbox, { filename: 'client.js' })
-  assert.equal(loaded.id, '@local/notify-hub')
+  assert.equal(loaded.id, '@fei-ai-hub/dsh-notify-hub')
 
   const ReactStub = {
     createElement(type, props, ...children) {
@@ -1602,7 +1602,7 @@ function routeResponse() {
     assert.equal(typeof zh[key], 'string', `zh.${key}`)
   }
   assert.equal(slotRegistration.spec.name, 'plugins.row.config')
-  assert.equal(slotRegistration.spec.key, '@local/notify-hub#notify-hub')
+  assert.equal(slotRegistration.spec.key, '@fei-ai-hub/dsh-notify-hub#notify-hub')
   assert.equal(typeof slotRegistration.render, 'function')
 
   const t = key => en[key] ?? key

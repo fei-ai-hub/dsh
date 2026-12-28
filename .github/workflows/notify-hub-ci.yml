@@ -80,6 +80,16 @@ jobs:
         working-directory: plugins/notify-hub
         run: npm audit --audit-level=high
 
+      - name: Validate npm package contents
+        if: steps.changes.outputs.changed == 'true'
+        working-directory: plugins/notify-hub
+        run: |
+          set -euo pipefail
+          npm pack --dry-run --json > /tmp/npm-pack.json
+          python3 ../../scripts/check_npm_pack.py \
+            --plugin notify-hub \
+            --pack-json /tmp/npm-pack.json
+
       - name: Run smoke tests
         if: steps.changes.outputs.changed == 'true'
         working-directory: plugins/notify-hub

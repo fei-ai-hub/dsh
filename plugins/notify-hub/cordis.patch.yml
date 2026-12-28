@@ -1,6 +1,6 @@
 - insert:
     - id: notify-hub
-      name: '@local/notify-hub'
+      name: '@fei-ai-hub/dsh-notify-hub'
       config:
         baseUrl: ''
         sendKey: ''

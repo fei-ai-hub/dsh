@@ -2,9 +2,9 @@
 """Generate plugin release notes from commits since the plugin's last tag.
 
 Output follows docs/release-notes-template.md with the project's multi-plugin
-adaptation: the heading uses the plugin package name, the compare link uses the
-plugin-scoped tags, and the final line points to the plugin source directory
-because DSH plugins do not publish container images.
+adaptation: the heading uses the plugin short name, the compare link uses the
+plugin-scoped tags, and the final lines point to the npm package and install
+command because DSH plugins do not publish container images.
 """
 
 import argparse
@@ -12,6 +12,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+from check_plugin_version import expected_package_name
 
 PLUGIN_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 STABLE_VERSION_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
@@ -134,9 +136,10 @@ def main():
         f"{compare_base}...{tag}"
     )
     lines.append("")
-    lines.append(
-        f"**插件目录**：`plugins/{args.plugin}`（tag `{tag}`；DSH 插件不发布容器镜像）"
-    )
+    package_name = expected_package_name(args.plugin)
+    lines.append(f"**npm 包**：`{package_name}@{args.version}`")
+    lines.append("")
+    lines.append(f"**安装**：`dsh plugin --profile web add {package_name}`")
     content = "\n".join(lines) + "\n"
 
     if args.output:

@@ -1,9 +1,29 @@
 {
-  "name": "@local/notify-hub",
+  "name": "@fei-ai-hub/dsh-notify-hub",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "description": "Sends notifications through notify-hub and manages its send-key configuration from DSH.",
+  "license": "MIT",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "notify-hub",
+    "notification",
+    "alert"
+  ],
+  "homepage": "https://github.com/fei-ai-hub/dsh/tree/main/plugins/notify-hub#readme",
+  "bugs": {
+    "url": "https://github.com/fei-ai-hub/dsh/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fei-ai-hub/dsh.git",
+    "directory": "plugins/notify-hub"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

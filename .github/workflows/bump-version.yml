@@ -102,6 +102,7 @@ jobs:
           allowed = {
               f"plugins/{plugin}/package.json",
               f"plugins/{plugin}/README.md",
+              f"plugins/{plugin}/package-lock.json",
           }
           changed = set(
               subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines()
@@ -128,7 +129,7 @@ jobs:
           git config user.email "${bot_id}+${bot_login}@users.noreply.github.com"
           BRANCH="release/${PLUGIN}/${VERSION}"
           git switch -c "$BRANCH"
-          git add "plugins/${PLUGIN}/package.json" "plugins/${PLUGIN}/README.md"
+          git add "plugins/${PLUGIN}/package.json" "plugins/${PLUGIN}/README.md" "plugins/${PLUGIN}/package-lock.json"
           git commit -m "chore(release): ${PLUGIN} ${VERSION}"
           git push origin "$BRANCH"
 
@@ -151,7 +152,7 @@ jobs:
           - 插件：\`${PLUGIN}\`
           - 版本：\`${VERSION}\`
           - Tag：\`${TAG}\`
-          - 由手动触发 \`bump-version\` workflow 更新 \`plugins/${PLUGIN}/package.json\` 与 \`plugins/${PLUGIN}/README.md\`，并通过 \`scripts/check_plugin_version.py\` 校验。
+          - 由手动触发 \`bump-version\` workflow 更新 \`plugins/${PLUGIN}/package.json\`、\`plugins/${PLUGIN}/README.md\` 与 \`plugins/${PLUGIN}/package-lock.json\`，并通过 \`scripts/check_plugin_version.py\` 校验。
           - 需要人工审查、Approve 并使用 Rebase and merge 合并；合并后由 \`auto-tag-${PLUGIN}\` 校验并创建 annotated tag，再触发 tag 驱动的 release workflow。
           EOF
           )

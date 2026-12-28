@@ -1,6 +1,6 @@
 - insert:
     - id: im-push-bridge
-      name: '@local/im-push-bridge'
+      name: '@fei-ai-hub/dsh-im-push-bridge'
       config:
         path: /api/dsh-im-push
         secret: ''

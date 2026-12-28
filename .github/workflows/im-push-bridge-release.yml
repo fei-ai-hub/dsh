@@ -150,3 +150,76 @@ jobs:
               --verify-tag
           fi
           gh release view "$TAG" --json url --jq '"Release: " + .url' >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [verify, release]
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26.15.1"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify package version and contents
+        working-directory: plugins/im-push-bridge
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 ../../scripts/check_plugin_version.py \
+            --plugin im-push-bridge \
+            --version "$VERSION"
+          npm pack --dry-run --json > /tmp/npm-pack.json
+          python3 ../../scripts/check_npm_pack.py \
+            --plugin im-push-bridge \
+            --pack-json /tmp/npm-pack.json
+
+      - name: Publish to npm
+        working-directory: plugins/im-push-bridge
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          PACKAGE_NAME=$(python3 -c 'import json; print(json.load(open("package.json"))["name"])')
+          PACKAGE_VERSION="${VERSION#v}"
+          ENCODED_NAME=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="@"))' "$PACKAGE_NAME")
+          REGISTRY_URL="https://registry.npmjs.org/${ENCODED_NAME}/${PACKAGE_VERSION}"
+          if curl -fsS "$REGISTRY_URL" >/dev/null 2>&1; then
+            echo "${PACKAGE_NAME}@${PACKAGE_VERSION} already exists on npm; skipping publish"
+          else
+            npm publish --access public
+          fi
+          python3 - "$PACKAGE_NAME" "$PACKAGE_VERSION" <<'PY'
+          import json
+          import sys
+          import time
+          import urllib.parse
+          import urllib.request
+
+          name, version = sys.argv[1], sys.argv[2]
+          encoded = urllib.parse.quote(name, safe="@")
+          url = f"https://registry.npmjs.org/{encoded}/{version}"
+          last_error = None
+          for _ in range(15):
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as response:
+                      data = json.load(response)
+                  if data.get("name") == name and data.get("version") == version:
+                      print(f"verified npm package {name}@{version}")
+                      break
+              except Exception as exc:  # noqa: BLE001
+                  last_error = exc
+              time.sleep(2)
+          else:
+              raise SystemExit(f"npm package verification failed for {name}@{version}: {last_error}")
+          PY
