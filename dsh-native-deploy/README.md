@@ -76,7 +76,7 @@ sudo -u dshuser -H bash -lc 'command -v node; command -v dsh'
 
 ## 5. 创建目录并部署 helper
 
-将本仓库的 `dsh/native-helper/` 复制到服务器并安装依赖：
+将本仓库的 `dsh-native-deploy/native-helper/` 复制到服务器并安装依赖：
 
 ```bash
 sudo install -d -m 700 -o dshuser -g dshuser \
@@ -87,7 +87,7 @@ sudo install -d -m 700 -o dshuser -g dshuser \
 
 sudo -u dshuser -H bash -lc '
   set -e
-  cp -a /path/to/useful-tools/dsh/native-helper /home/dshuser/dsh-native-helper
+  cp -a /path/to/dsh/dsh-native-deploy/native-helper /home/dshuser/dsh-native-helper
   cd /home/dshuser/dsh-native-helper
   npm ci --omit=dev
   chmod 700 run.sh
@@ -131,7 +131,7 @@ helper 各文件职责：
 复制模板并按实际环境修改用户名、路径、域名和 Node 版本：
 
 ```bash
-sudo cp /path/to/useful-tools/dsh/systemd/dsh-native.service.example \
+sudo cp /path/to/dsh/dsh-native-deploy/systemd/dsh-native.service.example \
   /etc/systemd/system/dsh-native.service
 sudo editor /etc/systemd/system/dsh-native.service
 ```
