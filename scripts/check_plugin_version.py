@@ -186,7 +186,11 @@ def main():
     parser = argparse.ArgumentParser(description="Check plugin release version declarations")
     parser.add_argument("--plugin", required=True, help="plugin directory name under plugins/")
     parser.add_argument("--version", required=True, help="stable release version, e.g. v0.1.0")
-    parser.add_argument("--root", default=".", help="repository root")
+    parser.add_argument(
+        "--root",
+        default=str(Path(__file__).resolve().parents[1]),
+        help="repository root (defaults to this script's repository)",
+    )
     args = parser.parse_args()
 
     errors = check_plugin_version(args.root, args.plugin, args.version)
