@@ -1,0 +1,117 @@
+name: auto-tag-im-push-bridge
+run-name: auto-tag-im-push-bridge ${{ github.sha }}
+
+on:
+  push:
+    branches: [main]
+    # A release PR updates plugins/im-push-bridge/package.json (the plugin
+    # version source); filtering on this file avoids skipped runs for ordinary
+    # PR merges. Any triggered commit must still validate the merged release PR.
+    paths:
+      - plugins/im-push-bridge/package.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-tag-im-push-bridge-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  auto-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate release PR and plugin version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: main
+          COMMIT_SHA: ${{ github.sha }}
+          PLUGIN: im-push-bridge
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/pulls" > /tmp/commit-pulls.json
+          python3 scripts/check_plugin_release_pr.py \
+            --plugin "$PLUGIN" \
+            --commit-pulls /tmp/commit-pulls.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --base-branch "$BASE_BRANCH" \
+            --require-merged \
+            --output-version /tmp/release-version
+          VERSION=$(cat /tmp/release-version)
+          if [ "$(git rev-parse HEAD)" != "$COMMIT_SHA" ]; then
+            echo "::error::checked out commit does not match GitHub push SHA $COMMIT_SHA"
+            exit 1
+          fi
+          python3 scripts/check_plugin_version.py --plugin "$PLUGIN" --version "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=${PLUGIN}-${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for plugin CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release_ci.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$MERGE_SHA" \
+            --branch main \
+            --workflow .github/workflows/im-push-bridge-ci.yml \
+            --required-jobs im-push-bridge \
+            --wait-seconds 1800
+
+      - name: Ensure annotated tag exists
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+          MERGE_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            existing_type=$(git cat-file -t "refs/tags/$TAG" 2>/dev/null || true)
+            existing_target=$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}" || true)
+            if [ "$existing_type" != "tag" ]; then
+              echo "::error::existing tag $TAG is not an annotated tag; refusing to publish"
+              exit 1
+            fi
+            if [ "$existing_target" != "$MERGE_SHA" ]; then
+              echo "::error::tag $TAG already exists at a different commit; refusing to move it"
+              exit 1
+            fi
+            echo "Tag $TAG already exists as an annotated tag at $MERGE_SHA; reusing it"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "im-push-bridge $VERSION" "$MERGE_SHA"
+            git push origin "refs/tags/$TAG"
+          fi
+
+      - name: Dispatch release workflow on tag ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh workflow run im-push-bridge-release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          {
+            echo "### Plugin release auto-tag complete"
+            echo ""
+            echo "- Tag: \`$TAG\`"
+            echo "- Merge commit: \`${{ steps.release.outputs.sha }}\`"
+            echo "- Release workflow dispatched on tag ref"
+          } >> "$GITHUB_STEP_SUMMARY"

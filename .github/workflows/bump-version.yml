@@ -1,0 +1,188 @@
+name: bump-version
+run-name: bump-version ${{ inputs.plugin }} ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: "Plugin directory under plugins/"
+        required: true
+        type: choice
+        options:
+          - im-push-bridge
+          - notify-hub
+      version:
+        description: "Stable release version (vMAJOR.MINOR.PATCH), e.g. v0.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-version-${{ github.repository }}-${{ inputs.plugin }}
+  cancel-in-progress: false
+
+jobs:
+  bump-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Require main branch and valid unused version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLUGIN: ${{ inputs.plugin }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::bump-version workflow must run from main, got ${GITHUB_REF}"
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be a stable semver vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          TAG="${PLUGIN}-${VERSION}"
+          BRANCH="release/${PLUGIN}/${VERSION}"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::tag ${TAG} already exists"
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::release ${TAG} already exists"
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BRANCH}" >/dev/null 2>&1; then
+            echo "::error::branch ${BRANCH} already exists"
+            exit 1
+          fi
+          open_prs=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "${GITHUB_REPOSITORY%/*}:${BRANCH}" --state open --json number --jq 'length')
+          if [ "$open_prs" != "0" ]; then
+            echo "::error::an open pull request already exists for ${BRANCH}"
+            exit 1
+          fi
+
+      - name: Create release bot token
+        id: app-token
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: fei-ai-hub
+          repositories: dsh
+
+      - name: Checkout main
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Update and validate plugin version declarations
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/bump_plugin_version.py --plugin "$PLUGIN" --version "$VERSION"
+          python3 scripts/check_plugin_version.py --plugin "$PLUGIN" --version "$VERSION"
+          git diff --check
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          plugin = os.environ["PLUGIN"]
+          allowed = {
+              f"plugins/{plugin}/package.json",
+              f"plugins/{plugin}/README.md",
+          }
+          changed = set(
+              subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines()
+          )
+          if not changed:
+              sys.exit("bump_plugin_version.py did not change any files")
+          unexpected = sorted(changed - allowed)
+          if unexpected:
+              sys.exit("unexpected files changed: " + ", ".join(unexpected))
+          print("changed files:", ", ".join(sorted(changed)))
+          PY
+
+      - name: Commit and push release branch
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+          VERSION: ${{ inputs.version }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bot_login="${APP_SLUG}[bot]"
+          bot_id=$(gh api "users/${bot_login}" --jq .id)
+          git config user.name "$bot_login"
+          git config user.email "${bot_id}+${bot_login}@users.noreply.github.com"
+          BRANCH="release/${PLUGIN}/${VERSION}"
+          git switch -c "$BRANCH"
+          git add "plugins/${PLUGIN}/package.json" "plugins/${PLUGIN}/README.md"
+          git commit -m "chore(release): ${PLUGIN} ${VERSION}"
+          git push origin "$BRANCH"
+
+      - name: Create release PR and label
+        env:
+          APP_GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          PLUGIN: ${{ inputs.plugin }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          BRANCH="release/${PLUGIN}/${VERSION}"
+          TAG="${PLUGIN}-${VERSION}"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/labels/release" >/dev/null 2>&1; then
+            gh label create release --repo "$GITHUB_REPOSITORY" --color 0E8A16 --description "Plugin release PR"
+          fi
+          body=$(cat <<EOF
+          ## 插件版本发布
+
+          - 插件：\`${PLUGIN}\`
+          - 版本：\`${VERSION}\`
+          - Tag：\`${TAG}\`
+          - 由手动触发 \`bump-version\` workflow 更新 \`plugins/${PLUGIN}/package.json\` 与 \`plugins/${PLUGIN}/README.md\`，并通过 \`scripts/check_plugin_version.py\` 校验。
+          - 需要人工审查、Approve 并使用 Rebase and merge 合并；合并后由 \`auto-tag-${PLUGIN}\` 校验并创建 annotated tag，再触发 tag 驱动的 release workflow。
+          EOF
+          )
+          pr_url=$(GH_TOKEN="$APP_GH_TOKEN" gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore(release): ${PLUGIN} ${VERSION}" \
+            --body "$body")
+          labelled=0
+          for attempt in 1 2 3 4 5; do
+            if gh pr edit "$pr_url" --repo "$GITHUB_REPOSITORY" --add-label release && \
+              gh pr view "$pr_url" --repo "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name' | grep -qx release; then
+              labelled=1
+              break
+            fi
+            if [ "$attempt" = "5" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ "$labelled" != "1" ]; then
+            echo "::error::failed to add release label to $pr_url"
+            exit 1
+          fi
+          {
+            echo "### Plugin release PR created"
+            echo ""
+            echo "- Plugin: \`${PLUGIN}\`"
+            echo "- Version: \`${VERSION}\`"
+            echo "- Tag: \`${TAG}\`"
+            echo "- PR: ${pr_url}"
+            echo "- Next: review, approve, and merge with Rebase and merge"
+          } >> "$GITHUB_STEP_SUMMARY"

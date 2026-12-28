@@ -18,6 +18,13 @@
     "docs",
     "icon.svg"
   ],
+  "scripts": {
+    "test": "node test/smoke.mjs"
+  },
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.3.0-rc.4"
+  },
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.20.1"
   },
