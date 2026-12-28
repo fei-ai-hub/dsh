@@ -1,6 +1,6 @@
 {
   "name": "@fei-ai-hub/dsh-im-push-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Exposes a local HTTP endpoint that pushes text into an admitted DSH-IM chat.",
   "license": "MIT",
