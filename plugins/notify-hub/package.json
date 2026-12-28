@@ -1,6 +1,6 @@
 {
   "name": "@fei-ai-hub/dsh-notify-hub",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Sends notifications through notify-hub and manages its send-key configuration from DSH.",
   "license": "MIT",

@@ -1,6 +1,6 @@
 # notify-hub 通知（notify-hub）
 
-当前版本：`v0.1.0`。
+当前版本：`v0.2.0`。
 
 通过 [notify-hub](https://github.com/fei-ai-hub/notify-hub) 外发 API 发送通知的 DSH 插件。提供 Host 模型工具与 Plugins 页实时配置，只使用发送密钥（`X-API-Key`），不接触管理员密钥或渠道配置。
 
