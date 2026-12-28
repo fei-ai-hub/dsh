@@ -1,0 +1,27 @@
+# notify-hub 通知（notify-hub）
+
+通过 [notify-hub](https://github.com/fei-ai-hub/notify-hub) 外发 API 发送通知的 DSH 插件。提供 Host 模型工具与 Plugins 页实时配置，只使用发送密钥（`X-API-Key`），不接触管理员密钥或渠道配置。
+
+- **包名**：`@local/notify-hub`
+- **兼容**：`@deepseek-ai/dsh@^0.3.0-rc.4`（按 `dsh-v0.3.0-rc.4` 工具与配置契约实现）
+- **工具**：`notify_hub_send`、`notify_hub_channels`
+- **配置页**：Plugins → `notify-hub` 行 → 配置
+- **可选 Web 检查路由**：`GET /api/dsh-notify-hub/channels`（要求 DSH Web 登录态）
+
+## 快速开始
+
+1. 在 notify-hub 管理台创建应用、任务路由和发送密钥，确认任务路由绑定了需要的渠道。
+2. 在 DSH Plugins 页打开 `notify-hub` 配置，填写服务地址和发送密钥并保存；可按需调整超时与重试次数。
+3. 点击“检查连接”验证配置（使用已保存的配置读取可用渠道）。
+4. 让 Agent 调用 `notify_hub_send`，或在代码/程序中调用同名工具。
+
+```json
+{
+  "title": "支付回调失败",
+  "content": "订单 12345 连续重试 3 次仍失败",
+  "severity": "critical",
+  "metadata": { "service": "payment", "env": "prod", "order_id": "12345" }
+}
+```
+
+配置项、工具入参/返回值、重试策略、错误码与安全边界见 [docs/DETAIL.md](docs/DETAIL.md)。

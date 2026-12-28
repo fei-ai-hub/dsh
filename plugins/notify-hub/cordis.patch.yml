@@ -1,0 +1,8 @@
+- insert:
+    - id: notify-hub
+      name: '@local/notify-hub'
+      config:
+        baseUrl: ''
+        sendKey: ''
+        timeoutSeconds: 25
+        maxRetries: 2

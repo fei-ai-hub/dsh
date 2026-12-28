@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "notify-hub notifications",
+    "description": "Sends notifications through notify-hub and lists available channels, with live Plugins-page configuration for the server URL and write-only send key.",
+    "detail": "docs/DETAIL.md"
+  }
+}
