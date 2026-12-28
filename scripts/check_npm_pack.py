@@ -83,7 +83,11 @@ def main():
     parser = argparse.ArgumentParser(description="Check plugin npm pack manifest")
     parser.add_argument("--plugin", required=True, help="plugin directory name under plugins/")
     parser.add_argument("--pack-json", required=True, help="path to npm pack --dry-run --json output")
-    parser.add_argument("--root", default=".", help="repository root")
+    parser.add_argument(
+        "--root",
+        default=str(Path(__file__).resolve().parents[1]),
+        help="repository root (defaults to this script's repository)",
+    )
     args = parser.parse_args()
 
     try:
