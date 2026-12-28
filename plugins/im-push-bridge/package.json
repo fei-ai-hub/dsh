@@ -1,9 +1,30 @@
 {
-  "name": "@local/im-push-bridge",
+  "name": "@fei-ai-hub/dsh-im-push-bridge",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "description": "Exposes a local HTTP endpoint that pushes text into an admitted DSH-IM chat.",
+  "license": "MIT",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "im",
+    "wechat",
+    "push",
+    "notification"
+  ],
+  "homepage": "https://github.com/fei-ai-hub/dsh/tree/main/plugins/im-push-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/fei-ai-hub/dsh/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fei-ai-hub/dsh.git",
+    "directory": "plugins/im-push-bridge"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

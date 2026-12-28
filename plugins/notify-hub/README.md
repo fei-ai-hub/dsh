@@ -4,11 +4,17 @@
 
 通过 [notify-hub](https://github.com/fei-ai-hub/notify-hub) 外发 API 发送通知的 DSH 插件。提供 Host 模型工具与 Plugins 页实时配置，只使用发送密钥（`X-API-Key`），不接触管理员密钥或渠道配置。
 
-- **包名**：`@local/notify-hub`
+- **包名**：`@fei-ai-hub/dsh-notify-hub`
 - **兼容**：`@deepseek-ai/dsh@^0.3.0-rc.4`（按 `dsh-v0.3.0-rc.4` 工具与配置契约实现）
 - **工具**：`notify_hub_send`、`notify_hub_channels`
 - **配置页**：Plugins → `notify-hub` 行 → 配置
 - **可选 Web 检查路由**：`GET /api/dsh-notify-hub/channels`（要求 DSH Web 登录态）
+
+## 安装
+
+```bash
+dsh plugin --profile web add @fei-ai-hub/dsh-notify-hub
+```
 
 ## 快速开始
 

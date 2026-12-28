@@ -2,8 +2,9 @@
 """Update a plugin's version declarations for a stable release.
 
 The plugin package.json version is the single version source; the plugin
-README copies it in a human-readable "当前版本" line. Both files are updated
-together, validated, and restored if validation fails.
+README copies it in a human-readable "当前版本" line and package-lock.json
+carries the matching root name/version. All files are updated together,
+validated, and restored if validation fails.
 """
 
 import argparse
@@ -16,6 +17,7 @@ from check_plugin_version import (
     PLUGIN_NAME_RE,
     STABLE_VERSION_RE,
     check_plugin_version,
+    expected_package_name,
     plugin_paths,
 )
 
@@ -39,15 +41,31 @@ def bump_plugin_version(root, plugin, version):
     target_tuple = tuple(int(part) for part in match.groups())
 
     root = Path(root)
-    package_path, readme_path = plugin_paths(root, plugin)
+    package_path, readme_path, lock_path = plugin_paths(root, plugin)
     try:
         package_content = package_path.read_text(encoding="utf-8")
         readme_content = readme_path.read_text(encoding="utf-8")
+        lock_content = lock_path.read_text(encoding="utf-8")
         package = json.loads(package_content)
+        lock = json.loads(lock_content)
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"read plugin files: {exc}") from exc
     if not isinstance(package, dict):
         raise ValueError(f"plugins/{plugin}/package.json: expected a JSON object")
+    if not isinstance(lock, dict):
+        raise ValueError(f"plugins/{plugin}/package-lock.json: expected a JSON object")
+
+    expected_name = expected_package_name(plugin)
+    if package.get("name") != expected_name:
+        raise ValueError(
+            f"plugins/{plugin}/package.json: name must be {expected_name!r}"
+        )
+    packages = lock.get("packages")
+    root_package = packages.get("") if isinstance(packages, dict) else None
+    if lock.get("name") != expected_name or not isinstance(root_package, dict) or root_package.get("name") != expected_name:
+        raise ValueError(
+            f"plugins/{plugin}/package-lock.json: name must be {expected_name!r}"
+        )
 
     current = package.get("version")
     if not isinstance(current, str) or not re.fullmatch(r"\d+\.\d+\.\d+", current):
@@ -56,7 +74,8 @@ def bump_plugin_version(root, plugin, version):
     if target_tuple <= current_tuple:
         raise ValueError(f"target version {version} must be greater than current version v{current}")
 
-    package["version"] = version[1:]
+    target_version = version[1:]
+    package["version"] = target_version
     new_package_content = json.dumps(package, ensure_ascii=False, indent=2) + "\n"
     new_readme_content = replace_exactly_one(
         readme_content,
@@ -64,7 +83,14 @@ def bump_plugin_version(root, plugin, version):
         f"当前版本：`{version}`。",
         "README current version",
     )
-    if new_package_content == package_content and new_readme_content == readme_content:
+    lock["version"] = target_version
+    root_package["version"] = target_version
+    new_lock_content = json.dumps(lock, ensure_ascii=False, indent=2) + "\n"
+    if (
+        new_package_content == package_content
+        and new_readme_content == readme_content
+        and new_lock_content == lock_content
+    ):
         raise ValueError("no version declarations changed")
 
     written = []
@@ -72,6 +98,7 @@ def bump_plugin_version(root, plugin, version):
         for path, content in (
             (package_path, new_package_content),
             (readme_path, new_readme_content),
+            (lock_path, new_lock_content),
         ):
             path.write_text(content, encoding="utf-8")
             written.append(path)
@@ -82,6 +109,7 @@ def bump_plugin_version(root, plugin, version):
         original = {
             package_path: package_content,
             readme_path: readme_content,
+            lock_path: lock_content,
         }
         for path in written:
             path.write_text(original[path], encoding="utf-8")
@@ -90,6 +118,7 @@ def bump_plugin_version(root, plugin, version):
     changed = [
         f"plugins/{plugin}/package.json",
         f"plugins/{plugin}/README.md",
+        f"plugins/{plugin}/package-lock.json",
     ]
     print(f"updated {plugin} v{current} -> {version}")
     for relative_path in changed:

@@ -1,11 +1,11 @@
 window.__ModuleLoader__.load({
-  id: '@local/im-push-bridge',
+  id: '@fei-ai-hub/dsh-im-push-bridge',
   factory(require) {
     const React = require('react')
     const h = React.createElement
     const NS = 'imPushBridge'
     const SLOT = 'plugins.row.config'
-    const ROW_KEY = '@local/im-push-bridge#im-push-bridge'
+    const ROW_KEY = '@fei-ai-hub/dsh-im-push-bridge#im-push-bridge'
 
     const en = {
       summary: 'IM push bridge configuration',

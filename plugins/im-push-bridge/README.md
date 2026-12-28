@@ -4,10 +4,17 @@
 
 把其他进程的消息推进已接入 DSH-IM 的聊天（例如微信 wechat-pf）的本地 HTTP 桥。
 
+- **包名**：`@fei-ai-hub/dsh-im-push-bridge`
 - **强依赖**：`@xmanrui/dsh-im`（提供 Host 的 `dshIm` 投递服务）
 - **接口**：`POST /api/dsh-im-push/send`、`GET /api/dsh-im-push/chats`
 - **鉴权**：`x-push-secret: <secret>` 或 `Authorization: Bearer <secret>`
 - **推荐用法**：在 Plugins 页给目标配置别名，发送时用 `{"text":"...","alias":"wechat-pf"}`
+
+## 安装
+
+```bash
+dsh plugin --profile web add @fei-ai-hub/dsh-im-push-bridge
+```
 
 ```bash
 curl -X POST http://127.0.0.1:3179/api/dsh-im-push/send \
