@@ -210,7 +210,8 @@ jobs:
           encoded = urllib.parse.quote(name, safe="@")
           url = f"https://registry.npmjs.org/{encoded}/{version}"
           last_error = None
-          for _ in range(15):
+          # npm registry processing can take several minutes after publish.
+          for _ in range(150):
               try:
                   with urllib.request.urlopen(url, timeout=20) as response:
                       data = json.load(response)
