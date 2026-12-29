@@ -7,23 +7,27 @@ import { apply, Config, inject, name } from '../index.js'
 import {
   MAX_CONTENT_RUNES,
   MAX_IDEMPOTENCY_KEY_RUNES,
+  MAX_KEY_ALIAS_RUNES,
+  MAX_KEYS,
   MAX_METADATA_BYTES,
   MAX_SEND_KEY_CHARS,
   MAX_TITLE_RUNES,
   NotifyHubClientError,
   NotifyHubInputError,
   SEVERITIES,
-  listChannels,
+  getSendContext,
   normalizeBaseUrl,
   parseRetryAfter,
   prepareSendInput,
-  readConfiguredSendKey,
+  readConfiguredSendKeys,
   redactSecret,
+  resolveBaseConfig,
   resolveClientConfig,
   sendNotification,
 } from '../notify-hub-client.js'
 
 const SECRET = 'nh-send-secret-9f3a2b7c'
+const SECRET2 = 'nh-send-secret-secondary-4c1d'
 const BASE_URL = 'https://notify.example.com/api/v1'
 const originalFetch = globalThis.fetch
 
@@ -129,6 +133,25 @@ function execContext(signal = new AbortController().signal) {
   return { signal }
 }
 
+function sendContextResult(overrides = {}) {
+  return {
+    key_id: 'key-001',
+    key_name: 'production-sender',
+    key_hint: 'nh_send_...a1b2',
+    expires_at: null,
+    application_id: 'app-001',
+    application_name: 'Ops Alerts',
+    route_id: 'route-001',
+    route_name: 'production-route',
+    route_enabled: true,
+    channels: [
+      { id: 'ch-1', name: 'ops-mail', type: 'email', min_severity: 'warning' },
+      { id: 'ch-2', name: 'ops-webhook', type: 'webhook', min_severity: 'info' },
+    ],
+    ...overrides,
+  }
+}
+
 function sendResult(overrides = {}) {
   return {
     id: 'notif-001',
@@ -209,6 +232,7 @@ function routeResponse() {
     'https://notify.example.com/api/v1#frag',
     'https://notify.example.com/notifications',
     'https://notify.example.com/api/v1/notifications',
+    'https://notify.example.com/send/context',
     'https://notify.example.com/send/channels',
   ]) {
     const error = await rejectionOf(Promise.resolve().then(() => normalizeBaseUrl(bad)))
@@ -224,18 +248,23 @@ function routeResponse() {
     error => error.code === 'NOTIFY_HUB_NOT_CONFIGURED' && /send key/i.test(error.message),
   )
   assert.throws(
-    () => resolveClientConfig({ sendKey: SECRET }),
+    () => resolveClientConfig({ keys: [{ alias: 'default', key: SECRET }] }),
     error => error.code === 'NOTIFY_HUB_NOT_CONFIGURED' && /base URL/i.test(error.message),
+  )
+  assert.throws(
+    () => resolveClientConfig({ baseUrl: 'https://notify.example.com', keys: [] }),
+    error => error.code === 'NOTIFY_HUB_NOT_CONFIGURED' && /send key/i.test(error.message),
   )
 
   const plain = resolveClientConfig({
     baseUrl: ' https://notify.example.com/ ',
-    sendKey: `  ${SECRET}  `,
+    keys: [{ alias: ' default ', key: `  ${SECRET}  ` }],
     timeoutSeconds: 45,
     maxRetries: 1,
   })
   assert.deepEqual(plain, {
     baseUrl: BASE_URL,
+    alias: 'default',
     sendKey: SECRET,
     timeoutMs: 45_000,
     maxRetries: 1,
@@ -243,18 +272,19 @@ function routeResponse() {
 
   let live = {
     baseUrl: 'https://notify.example.com',
-    sendKey: SECRET,
+    keys: [{ alias: 'primary', key: SECRET }],
     timeoutSeconds: 60,
     maxRetries: 3,
   }
   const volatile = resolveClientConfig({
     baseUrl: { get: () => live.baseUrl },
-    sendKey: { get: () => live.sendKey },
+    keys: { get: () => live.keys },
     timeoutSeconds: { get: () => live.timeoutSeconds },
     maxRetries: { get: () => live.maxRetries },
   })
   assert.deepEqual(volatile, {
     baseUrl: BASE_URL,
+    alias: 'primary',
     sendKey: SECRET,
     timeoutMs: 60_000,
     maxRetries: 3,
@@ -262,31 +292,68 @@ function routeResponse() {
   live = { ...live, maxRetries: 0 }
   assert.equal(resolveClientConfig({
     baseUrl: { get: () => live.baseUrl },
-    sendKey: { get: () => live.sendKey },
+    keys: { get: () => live.keys },
     timeoutSeconds: { get: () => undefined },
     maxRetries: { get: () => live.maxRetries },
   }).maxRetries, 0)
   assert.equal(resolveClientConfig({
     baseUrl: { get: () => live.baseUrl },
-    sendKey: { get: () => live.sendKey },
+    keys: { get: () => live.keys },
     timeoutSeconds: { get: () => undefined },
     maxRetries: { get: () => live.maxRetries },
   }).timeoutMs, 25_000)
 
+  const twoKeys = {
+    baseUrl: BASE_URL,
+    keys: [
+      { alias: 'primary', key: SECRET },
+      { alias: 'secondary', key: SECRET2 },
+    ],
+    timeoutSeconds: 30,
+    maxRetries: 0,
+  }
+  assert.equal(resolveClientConfig(twoKeys, 'secondary').sendKey, SECRET2)
+  assert.equal(resolveClientConfig(twoKeys, ' primary ').alias, 'primary')
+  assert.throws(
+    () => resolveClientConfig(twoKeys),
+    error => error instanceof NotifyHubClientError
+      && error.code === 'NOTIFY_HUB_ALIAS_REQUIRED'
+      && /primary/.test(error.message)
+      && /secondary/.test(error.message),
+  )
+  assert.throws(
+    () => resolveClientConfig(twoKeys, 'missing'),
+    error => error instanceof NotifyHubClientError
+      && error.code === 'NOTIFY_HUB_ALIAS_NOT_FOUND'
+      && /primary/.test(error.message)
+      && /secondary/.test(error.message),
+  )
+  assert.throws(
+    () => resolveClientConfig(twoKeys, 42),
+    error => error.code === 'NOTIFY_HUB_CONFIG',
+  )
+
   const badConfigs = [
-    [{ baseUrl: 'https://notify.example.com', sendKey: SECRET, timeoutSeconds: 4 }, /timeoutSeconds/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: SECRET, timeoutSeconds: 301 }, /timeoutSeconds/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: SECRET, timeoutSeconds: 25.5 }, /timeoutSeconds/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: SECRET, timeoutSeconds: '25' }, /timeoutSeconds/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: SECRET, maxRetries: -1 }, /maxRetries/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: SECRET, maxRetries: 6 }, /maxRetries/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: SECRET, maxRetries: 1.5 }, /maxRetries/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: SECRET, maxRetries: '2' }, /maxRetries/],
-    [{ baseUrl: 42, sendKey: SECRET }, /base URL must be a string/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: 42 }, /send key must be a string/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: 'x'.repeat(MAX_SEND_KEY_CHARS + 1) }, /at most/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: 'abc\ndef' }, /control characters/],
-    [{ baseUrl: 'https://notify.example.com', sendKey: 'abc\tdef' }, /control characters/],
+    [{ baseUrl: 'https://notify.example.com', keys: [{ alias: 'a', key: SECRET }], timeoutSeconds: 4 }, /timeoutSeconds/],
+    [{ baseUrl: 'https://notify.example.com', keys: [{ alias: 'a', key: SECRET }], timeoutSeconds: 301 }, /timeoutSeconds/],
+    [{ baseUrl: 'https://notify.example.com', keys: [{ alias: 'a', key: SECRET }], timeoutSeconds: 25.5 }, /timeoutSeconds/],
+    [{ baseUrl: 'https://notify.example.com', keys: [{ alias: 'a', key: SECRET }], timeoutSeconds: '25' }, /timeoutSeconds/],
+    [{ baseUrl: 'https://notify.example.com', keys: [{ alias: 'a', key: SECRET }], maxRetries: -1 }, /maxRetries/],
+    [{ baseUrl: 'https://notify.example.com', keys: [{ alias: 'a', key: SECRET }], maxRetries: 6 }, /maxRetries/],
+    [{ baseUrl: 'https://notify.example.com', keys: [{ alias: 'a', key: SECRET }], maxRetries: 1.5 }, /maxRetries/],
+    [{ baseUrl: 'https://notify.example.com', keys: [{ alias: 'a', key: SECRET }], maxRetries: '2' }, /maxRetries/],
+    [{ baseUrl: 42, keys: [{ alias: 'a', key: SECRET }] }, /base URL must be a string/],
+    [{ baseUrl: BASE_URL, keys: 'nope' }, /keys must be an array/],
+    [{ baseUrl: BASE_URL, keys: ['nope'] }, /keys\[0\] must be an object/],
+    [{ baseUrl: BASE_URL, keys: [{ alias: '', key: SECRET }] }, /alias must be a non-empty string/],
+    [{ baseUrl: BASE_URL, keys: [{ alias: 'a'.repeat(MAX_KEY_ALIAS_RUNES + 1), key: SECRET }] }, /at most/],
+    [{ baseUrl: BASE_URL, keys: [{ alias: 'bad\nalias', key: SECRET }] }, /control characters/],
+    [{ baseUrl: BASE_URL, keys: [{ alias: 'dup', key: SECRET }, { alias: 'dup', key: SECRET2 }] }, /duplicated/],
+    [{ baseUrl: BASE_URL, keys: [{ alias: 'a', key: 42 }] }, /key must be a non-empty string/],
+    [{ baseUrl: BASE_URL, keys: [{ alias: 'a', key: '' }] }, /key must be a non-empty string/],
+    [{ baseUrl: BASE_URL, keys: [{ alias: 'a', key: 'x'.repeat(MAX_SEND_KEY_CHARS + 1) }] }, /at most/],
+    [{ baseUrl: BASE_URL, keys: [{ alias: 'a', key: 'abc\ndef' }] }, /control characters/],
+    [{ baseUrl: BASE_URL, keys: [{ alias: 'a', key: 'abc\tdef' }] }, /control characters/],
   ]
   for (const [config, pattern] of badConfigs) {
     assert.throws(() => resolveClientConfig(config), error => {
@@ -294,19 +361,54 @@ function routeResponse() {
       assert.equal(error.code, 'NOTIFY_HUB_CONFIG')
       assert.match(error.message, pattern)
       assert.equal(error.message.includes(SECRET), false)
+      assert.equal(error.message.includes(SECRET2), false)
       return true
     })
   }
   assert.equal(resolveClientConfig({
     baseUrl: 'https://notify.example.com',
-    sendKey: 'x'.repeat(MAX_SEND_KEY_CHARS),
+    keys: [{ alias: 'a', key: 'x'.repeat(MAX_SEND_KEY_CHARS) }],
+    timeoutSeconds: 30,
+    maxRetries: 0,
   }).sendKey.length, MAX_SEND_KEY_CHARS)
 
-  assert.equal(readConfiguredSendKey({ sendKey: `  ${SECRET}  ` }), SECRET)
-  assert.equal(readConfiguredSendKey({ sendKey: { get: () => SECRET } }), SECRET)
-  assert.equal(readConfiguredSendKey({ sendKey: 42 }), '')
-  assert.equal(readConfiguredSendKey({ sendKey: { get: () => { throw new Error(`read ${SECRET}`) } } }), '')
-  assert.equal(readConfiguredSendKey(undefined), '')
+  const maxKeys = Array.from({ length: MAX_KEYS }, (_, index) => ({ alias: `key-${index}`, key: SECRET }))
+  assert.equal(resolveClientConfig({
+    baseUrl: BASE_URL,
+    keys: maxKeys,
+    timeoutSeconds: 30,
+    maxRetries: 0,
+  }, 'key-0').sendKey, SECRET)
+  assert.throws(
+    () => resolveClientConfig({
+      baseUrl: BASE_URL,
+      keys: [...maxKeys, { alias: 'over-limit', key: SECRET }],
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    }),
+    error => error.code === 'NOTIFY_HUB_CONFIG' && /at most/.test(error.message),
+  )
+
+  assert.deepEqual(readConfiguredSendKeys({
+    keys: [
+      { alias: 'a', key: `  ${SECRET}  ` },
+      { alias: 'b', key: SECRET2 },
+      { alias: 'c', key: '' },
+    ],
+  }), [SECRET, SECRET2])
+  assert.deepEqual(readConfiguredSendKeys({ keys: { get: () => [{ alias: 'a', key: SECRET }] } }), [SECRET])
+  assert.deepEqual(readConfiguredSendKeys({ keys: 'nope' }), [])
+  assert.deepEqual(readConfiguredSendKeys({ keys: { get: () => { throw new Error(`read ${SECRET}`) } } }), [])
+  assert.deepEqual(readConfiguredSendKeys(undefined), [])
+  assert.equal(readConfiguredSendKeys({ keys: [{ alias: 'a', key: 42 }] }).length, 0)
+
+  assert.equal(redactSecret(`key ${SECRET} twice ${SECRET}`, SECRET), 'key *** twice ***')
+  assert.equal(redactSecret('plain text', ''), 'plain text')
+  assert.equal(redactSecret('plain text', undefined), 'plain text')
+  assert.equal(redactSecret(`a ${SECRET} b ${SECRET2}`, [SECRET, SECRET2]), 'a *** b ***')
+
+  const base = resolveBaseConfig({ baseUrl: ' https://notify.example.com/ ', timeoutSeconds: 12, maxRetries: 1 })
+  assert.deepEqual(base, { baseUrl: BASE_URL, timeoutMs: 12_000, maxRetries: 1 })
 }
 
 // ---------------------------------------------------------------------------
@@ -527,56 +629,102 @@ function routeResponse() {
 }
 
 // ---------------------------------------------------------------------------
-// Client: channels listing
+// Client: send context
 // ---------------------------------------------------------------------------
 {
   const calls = []
-  const result = await listChannels(resolvedConfig(), {
+  const result = await getSendContext(resolvedConfig(), {
     fetch: async (url, init) => {
       calls.push({ url, init })
-      return jsonResponse(200, {
-        items: [
-          { id: 'ch-1', name: 'ops-mail', type: 'email', min_severity: 'warning' },
-          { id: 'ch-2', name: 'ops-webhook', type: 'webhook', min_severity: 'info' },
-        ],
-      })
+      return jsonResponse(200, sendContextResult())
     },
   })
   assert.equal(calls.length, 1)
-  assert.equal(calls[0].url, `${BASE_URL}/send/channels`)
+  assert.equal(calls[0].url, `${BASE_URL}/send/context`)
   assert.equal(calls[0].init.method, 'GET')
   assert.equal(calls[0].init.redirect, 'manual')
   assert.deepEqual(calls[0].init.headers, { accept: 'application/json', 'X-API-Key': SECRET })
+  assert.equal(calls[0].init.body, undefined)
   assert.deepEqual(result, {
+    key: { id: 'key-001', name: 'production-sender', hint: 'nh_send_...a1b2' },
+    application: { id: 'app-001', name: 'Ops Alerts' },
+    route: { id: 'route-001', name: 'production-route', enabled: true },
     items: [
       { id: 'ch-1', name: 'ops-mail', type: 'email', minSeverity: 'warning' },
       { id: 'ch-2', name: 'ops-webhook', type: 'webhook', minSeverity: 'info' },
     ],
   })
 
-  const empty = await listChannels(resolvedConfig(), {
-    fetch: async () => jsonResponse(200, { items: [] }),
+  const expiring = await getSendContext(resolvedConfig(), {
+    fetch: async () => jsonResponse(200, sendContextResult({ expires_at: '2027-01-01T00:00:00Z' })),
   })
-  assert.deepEqual(empty, { items: [] })
+  assert.equal(expiring.key.expiresAt, '2027-01-01T00:00:00Z')
 
+  const disabled = await getSendContext(resolvedConfig(), {
+    fetch: async () => jsonResponse(200, sendContextResult({
+      route_id: '',
+      route_name: '',
+      route_enabled: false,
+      channels: [],
+    })),
+  })
+  assert.deepEqual(disabled.route, { id: '', name: '', enabled: false })
+  assert.deepEqual(disabled.items, [])
+
+  const redacted = await getSendContext(resolvedConfig(), {
+    fetch: async () => jsonResponse(200, sendContextResult({
+      key_id: `key-${SECRET}`,
+      key_name: `name-${SECRET}`,
+      key_hint: `hint-${SECRET}`,
+      application_name: `app-${SECRET}`,
+      route_name: `route-${SECRET}`,
+      channels: [{ id: `ch-${SECRET}`, name: `chan-${SECRET}`, type: 'webhook', min_severity: 'info' }],
+    })),
+  })
+  assert.equal(JSON.stringify(redacted).includes(SECRET), false)
+  assert.equal(redacted.key.id, 'key-***')
+  assert.equal(redacted.key.name, 'name-***')
+  assert.equal(redacted.key.hint, 'hint-***')
+  assert.equal(redacted.application.name, 'app-***')
+  assert.equal(redacted.route.name, 'route-***')
+  assert.equal(redacted.items[0].name, 'chan-***')
+
+  const base = sendContextResult()
   const badPayloads = [
-    { items: 'nope' },
-    {},
-    { items: [{ id: 'ch-1', name: 'n', type: 'email' }] },
-    { items: [{ id: 'ch-1', name: 'n', type: 'email', min_severity: 'fatal' }] },
-    { items: [{ id: 'ch-1', name: 'n', min_severity: 'info' }] },
+    null,
+    [],
+    'nope',
+    { ...base, key_id: 1 },
+    { ...base, key_name: 1 },
+    { ...base, key_hint: 1 },
+    { ...base, application_id: 1 },
+    { ...base, application_name: 1 },
+    { ...base, route_id: 1 },
+    { ...base, route_name: 1 },
+    { ...base, route_enabled: 'yes' },
+    { ...base, expires_at: 123 },
+    { ...base, channels: 'nope' },
+    { ...base, channels: [{ id: 'ch-1', name: 'n', type: 'email' }] },
+    { ...base, channels: [{ id: 'ch-1', name: 'n', type: 'email', min_severity: 'fatal' }] },
+    { ...base, channels: [{ id: 'ch-1', name: 'n', min_severity: 'info' }] },
   ]
   for (const payload of badPayloads) {
-    const error = await rejectionOf(listChannels(resolvedConfig(), {
+    const error = await rejectionOf(getSendContext(resolvedConfig(), {
       fetch: async () => jsonResponse(200, payload),
     }))
     assert.ok(error instanceof NotifyHubClientError)
     assert.equal(error.code, 'NOTIFY_HUB_INVALID_RESPONSE')
   }
-  const wrongSuccess = await rejectionOf(listChannels(resolvedConfig(), {
-    fetch: async () => jsonResponse(201, { items: [] }),
+  const wrongSuccess = await rejectionOf(getSendContext(resolvedConfig(), {
+    fetch: async () => jsonResponse(201, sendContextResult()),
   }))
   assert.equal(wrongSuccess.code, 'NOTIFY_HUB_INVALID_RESPONSE')
+  const missingField = { ...base }
+  delete missingField.route_enabled
+  const missingError = await rejectionOf(getSendContext(resolvedConfig(), {
+    fetch: async () => jsonResponse(200, missingField),
+  }))
+  assert.equal(missingError.code, 'NOTIFY_HUB_INVALID_RESPONSE')
 }
 
 // ---------------------------------------------------------------------------
@@ -946,13 +1094,15 @@ function routeResponse() {
   assert.equal(typeof Config, 'function')
 
   const fields = Config.dict
-  assert.deepEqual(Object.keys(fields).sort(), ['baseUrl', 'maxRetries', 'sendKey', 'timeoutSeconds'])
+  assert.deepEqual(Object.keys(fields).sort(), ['baseUrl', 'keys', 'maxRetries', 'timeoutSeconds'])
   for (const [key, field] of Object.entries(fields)) {
     assert.equal(field.meta.volatile, true, `${key} must be volatile`)
   }
   assert.equal(fields.baseUrl.meta.default, '')
-  assert.equal(fields.sendKey.meta.default, '')
-  assert.equal(fields.sendKey.meta.role, 'secret')
+  assert.deepEqual(fields.keys.meta.default, [])
+  assert.equal(fields.keys.type, 'array')
+  assert.equal(fields.keys.inner.dict.key.meta.role, 'secret')
+  assert.equal(fields.keys.inner.dict.alias.meta.role, undefined)
   assert.equal(fields.timeoutSeconds.meta.default, 25)
   assert.equal(fields.timeoutSeconds.meta.min, 5)
   assert.equal(fields.timeoutSeconds.meta.max, 300)
@@ -964,7 +1114,7 @@ function routeResponse() {
 
   const parsed = Config({})
   assert.equal(parsed.baseUrl.get(), '')
-  assert.equal(parsed.sendKey.get(), '')
+  assert.deepEqual(parsed.keys.get(), [])
   assert.equal(parsed.timeoutSeconds.get(), 25)
   assert.equal(parsed.maxRetries.get(), 2)
 
@@ -974,10 +1124,10 @@ function routeResponse() {
   assert.equal(withoutWeb.routes.size, 0)
 
   const withWeb = mountPlugin({}, { withWebServer: true })
-  assert.equal(withWeb.routes.has('/api/dsh-notify-hub/channels'), true)
-  const route = withWeb.routes.get('/api/dsh-notify-hub/channels')
+  assert.equal(withWeb.routes.has('/api/dsh-notify-hub/context'), true)
+  const route = withWeb.routes.get('/api/dsh-notify-hub/context')
   assert.equal(route.kind, 'exact')
-  assert.equal(route.path, '/api/dsh-notify-hub/channels')
+  assert.equal(route.path, '/api/dsh-notify-hub/context')
   assert.equal(route.auth, 'required')
   assert.equal(typeof route.handler, 'function')
 
@@ -988,8 +1138,13 @@ function routeResponse() {
   assert.deepEqual(sendTool.parameters.required, ['title', 'content', 'severity'])
   assert.deepEqual(sendTool.parameters.properties.severity.enum, [...SEVERITIES])
   assert.equal(sendTool.parameters.properties.metadata.additionalProperties, true)
+  assert.equal(sendTool.parameters.properties.alias.type, 'string')
+  assert.equal(channelsTool.parameters.properties.alias.type, 'string')
   assert.equal(sendTool.output.schema.required.includes('idempotencyKey'), true)
   assert.equal(channelsTool.output.schema.required.includes('items'), true)
+  assert.equal(channelsTool.output.schema.required.includes('key'), true)
+  assert.equal(channelsTool.output.schema.required.includes('application'), true)
+  assert.equal(channelsTool.output.schema.required.includes('route'), true)
 
   const callView = sendTool.presentCall({
     title: 'payment failed',
@@ -1002,17 +1157,25 @@ function routeResponse() {
   assert.match(callView.title, /warning/)
   assert.match(callView.title, /payment failed/)
   assert.deepEqual(callView.rawInput, { title: 'payment failed', severity: 'warning', idempotencyKey: 'event-1' })
+  const aliasCallView = sendTool.presentCall({
+    title: 'payment failed',
+    content: 'body',
+    severity: 'warning',
+    alias: 'ops',
+  })
+  assert.deepEqual(aliasCallView.rawInput, { title: 'payment failed', severity: 'warning', alias: 'ops' })
   assert.equal(sendTool.presentCall({ title: 'bad' }), undefined)
   const channelsView = channelsTool.presentCall({})
   assert.equal(channelsView.card, 'generic')
   assert.equal(channelsView.kind, 'other')
+  assert.match(channelsTool.presentCall({ alias: 'ops' }).title, /ops/)
 }
 
 // ---------------------------------------------------------------------------
 // Host: notify_hub_send success, output schema, render, idempotency key
 // ---------------------------------------------------------------------------
 {
-  const config = { baseUrl: 'https://notify.example.com', sendKey: SECRET, timeoutSeconds: 30, maxRetries: 0 }
+  const config = { baseUrl: 'https://notify.example.com', keys: [{ alias: 'default', key: SECRET }], timeoutSeconds: 30, maxRetries: 0 }
   const { tools } = mountPlugin(config)
   const sendTool = tools.get('notify_hub_send')
 
@@ -1137,10 +1300,10 @@ function routeResponse() {
   })
 
   // Volatile config references are read on every call.
-  const liveState = { baseUrl: '', sendKey: '', timeoutSeconds: 30, maxRetries: 0 }
+  const liveState = { baseUrl: '', keys: [], timeoutSeconds: 30, maxRetries: 0 }
   const liveMount = mountPlugin({
     baseUrl: { get: () => liveState.baseUrl },
-    sendKey: { get: () => liveState.sendKey },
+    keys: { get: () => liveState.keys },
     timeoutSeconds: { get: () => liveState.timeoutSeconds },
     maxRetries: { get: () => liveState.maxRetries },
   })
@@ -1149,7 +1312,10 @@ function routeResponse() {
   assert.equal(unconfigured.code, 'NOTIFY_HUB_NOT_CONFIGURED')
   assert.ok(unconfigured instanceof HarnessError)
   liveState.baseUrl = 'https://notify.example.com/'
-  liveState.sendKey = SECRET
+  liveState.keys = [
+    { alias: 'primary', key: SECRET },
+    { alias: 'secondary', key: SECRET2 },
+  ]
   const liveCalls = []
   await withGlobalFetch(async (url, init) => {
     liveCalls.push({ url, init })
@@ -1160,45 +1326,59 @@ function routeResponse() {
       deliveries: [],
     })
   }, async () => {
+    const missingAlias = await rejectionOf(liveTool.execute({
+      title: 't',
+      content: 'c',
+      severity: 'info',
+    }, execContext()))
+    assert.equal(missingAlias.code, 'NOTIFY_HUB_ALIAS_REQUIRED')
     const value = await liveTool.execute({
       title: 't',
       content: 'c',
       severity: 'info',
+      alias: 'secondary',
       idempotencyKey: 'live-key',
     }, execContext())
     assert.equal(value.id, 'notif-live')
   })
   assert.equal(liveCalls.length, 1)
   assert.equal(liveCalls[0].url, `${BASE_URL}/notifications`)
-  assert.equal(liveCalls[0].init.headers['X-API-Key'], SECRET)
+  assert.equal(liveCalls[0].init.headers['X-API-Key'], SECRET2)
 }
 
 // ---------------------------------------------------------------------------
-// Host: notify_hub_channels tool
+// Host: notify_hub_channels tool (send context)
 // ---------------------------------------------------------------------------
 {
-  const config = { baseUrl: BASE_URL, sendKey: SECRET, timeoutSeconds: 30, maxRetries: 0 }
+  const config = { baseUrl: BASE_URL, keys: [{ alias: 'default', key: SECRET }], timeoutSeconds: 30, maxRetries: 0 }
   const { tools } = mountPlugin(config)
   const channelsTool = tools.get('notify_hub_channels')
 
   const calls = []
   await withGlobalFetch(async (url, init) => {
     calls.push({ url, init })
-    return jsonResponse(200, {
-      items: [
+    return jsonResponse(200, sendContextResult({
+      key_hint: `nh_${SECRET}`,
+      application_name: `app-${SECRET}`,
+      route_name: `route-${SECRET}`,
+      channels: [
         { id: 'ch-1', name: 'ops-mail', type: 'email', min_severity: 'warning' },
         { id: `ch-${SECRET}`, name: `chan-${SECRET}`, type: 'webhook', min_severity: 'info' },
       ],
-    })
+    }))
   }, async () => {
     const value = await channelsTool.execute({}, execContext())
     assert.deepEqual(validateJsonSchemaValue(channelsTool.output.schema, value), [])
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].url, `${BASE_URL}/send/channels`)
+    assert.equal(calls[0].url, `${BASE_URL}/send/context`)
     assert.equal(calls[0].init.method, 'GET')
     assert.equal(calls[0].init.redirect, 'manual')
     assert.deepEqual(calls[0].init.headers, { accept: 'application/json', 'X-API-Key': SECRET })
     assert.equal(calls[0].init.body, undefined)
+    assert.equal(value.key.hint, 'nh_***')
+    assert.equal(value.application.name, 'app-***')
+    assert.equal(value.route.name, 'route-***')
+    assert.equal(value.route.enabled, true)
     assert.equal(value.items.length, 2)
     assert.deepEqual(value.items[0], { id: 'ch-1', name: 'ops-mail', type: 'email', minSeverity: 'warning' })
     assert.equal(JSON.stringify(value).includes(SECRET), false)
@@ -1208,20 +1388,56 @@ function routeResponse() {
     assert.equal(rendered.length, 1)
     assert.equal(rendered[0].type, 'text')
     assert.ok(rendered[0].text.includes('notify-hub channels (2)'))
+    assert.ok(rendered[0].text.includes('Application: app-***'))
+    assert.ok(rendered[0].text.includes('Route: route-***'))
     assert.ok(rendered[0].text.includes('ops-mail'))
     assert.ok(rendered[0].text.includes('min severity warning'))
     assert.equal(rendered[0].text.includes(SECRET), false)
   })
 
-  const emptyRender = channelsTool.output.render({}, { items: [] })
+  const emptyRender = channelsTool.output.render({}, {
+    key: { id: 'key-1', name: 'k', hint: 'nh_...' },
+    application: { id: 'app-1', name: 'app' },
+    route: { id: '', name: '', enabled: false },
+    items: [],
+  })
   assert.match(emptyRender[0].text, /No enabled notify-hub channels/)
+  assert.match(emptyRender[0].text, /\[disabled\]/)
+
+  {
+    const multi = mountPlugin({
+      baseUrl: BASE_URL,
+      keys: [
+        { alias: 'primary', key: SECRET },
+        { alias: 'secondary', key: SECRET2 },
+      ],
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    })
+    const tool = multi.tools.get('notify_hub_channels')
+    const keysSeen = []
+    await withGlobalFetch(async (url, init) => {
+      keysSeen.push({ url, key: init.headers['X-API-Key'] })
+      return jsonResponse(200, sendContextResult())
+    }, async () => {
+      const value = await tool.execute({ alias: 'secondary' }, execContext())
+      assert.equal(value.application.name, 'Ops Alerts')
+    })
+    assert.deepEqual(keysSeen, [{ url: `${BASE_URL}/send/context`, key: SECRET2 }])
+    const missingAlias = await rejectionOf(tool.execute({}, execContext()))
+    assert.equal(missingAlias.code, 'NOTIFY_HUB_ALIAS_REQUIRED')
+    const unknownAlias = await rejectionOf(tool.execute({ alias: 'missing' }, execContext()))
+    assert.equal(unknownAlias.code, 'NOTIFY_HUB_ALIAS_NOT_FOUND')
+    assert.equal(unknownAlias.message.includes(SECRET), false)
+    assert.equal(unknownAlias.message.includes(SECRET2), false)
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Host: tool argument errors, config errors, upstream error mapping
 // ---------------------------------------------------------------------------
 {
-  const config = { baseUrl: BASE_URL, sendKey: SECRET, timeoutSeconds: 30, maxRetries: 0 }
+  const config = { baseUrl: BASE_URL, keys: [{ alias: 'default', key: SECRET }], timeoutSeconds: 30, maxRetries: 0 }
   const { tools } = mountPlugin(config)
   const sendTool = tools.get('notify_hub_send')
   const channelsTool = tools.get('notify_hub_channels')
@@ -1253,13 +1469,10 @@ function routeResponse() {
       assert.equal(error.code, 'INVALID_ARGS')
       assert.equal(error.message.includes(SECRET), false)
     }
-    const badChannelsArgs = await rejectionOf(channelsTool.execute({ extra: true }, execContext()))
-    // notify_hub_channels declares no parameters; its implicit root is open, so extra fields are ignored.
-    assert.equal(badChannelsArgs.code, 'NOTIFY_HUB_UNAVAILABLE')
-    assert.equal(fetchCalls, 1)
+    assert.equal(fetchCalls, 0)
   })
 
-  const badBase = mountPlugin({ baseUrl: 'http://notify.example.com', sendKey: SECRET, timeoutSeconds: 30, maxRetries: 0 })
+  const badBase = mountPlugin({ baseUrl: 'http://notify.example.com', keys: [{ alias: 'default', key: SECRET }], timeoutSeconds: 30, maxRetries: 0 })
   const badBaseTool = badBase.tools.get('notify_hub_send')
   const badBaseError = await rejectionOf(badBaseTool.execute({ title: 't', content: 'c', severity: 'info' }, execContext()))
   assert.ok(badBaseError instanceof HarnessError)
@@ -1313,7 +1526,7 @@ function routeResponse() {
   {
     const failing = mountPlugin({
       baseUrl: { get() { throw new Error(`config exploded with ${SECRET}`) } },
-      sendKey: { get() { return SECRET } },
+      keys: { get() { return [{ alias: 'default', key: SECRET }] } },
       timeoutSeconds: 30,
       maxRetries: 0,
     })
@@ -1356,7 +1569,7 @@ function routeResponse() {
 // Host: abort signal propagation through tools
 // ---------------------------------------------------------------------------
 {
-  const config = { baseUrl: BASE_URL, sendKey: SECRET, timeoutSeconds: 30, maxRetries: 2 }
+  const config = { baseUrl: BASE_URL, keys: [{ alias: 'default', key: SECRET }], timeoutSeconds: 30, maxRetries: 2 }
   const { tools } = mountPlugin(config)
   const sendTool = tools.get('notify_hub_send')
 
@@ -1403,14 +1616,23 @@ function routeResponse() {
 }
 
 // ---------------------------------------------------------------------------
-// Host: optional authenticated channels check route
+// Host: optional authenticated context route
 // ---------------------------------------------------------------------------
 {
-  const goodConfig = { baseUrl: BASE_URL, sendKey: SECRET, timeoutSeconds: 30, maxRetries: 0 }
+  const goodConfig = {
+    baseUrl: BASE_URL,
+    keys: [
+      { alias: 'primary', key: SECRET },
+      { alias: 'secondary', key: SECRET2 },
+    ],
+    timeoutSeconds: 30,
+    maxRetries: 0,
+  }
 
   {
     const { routes } = mountPlugin(goodConfig, { withWebServer: true })
-    const route = routes.get('/api/dsh-notify-hub/channels')
+    const route = routes.get('/api/dsh-notify-hub/context')
+    assert.ok(route)
 
     const wrongMethod = routeResponse()
     await route.handler(routeRequest('POST'), wrongMethod)
@@ -1422,35 +1644,48 @@ function routeResponse() {
     const calls = []
     await withGlobalFetch(async (url, init) => {
       calls.push({ url, init })
-      return jsonResponse(200, {
-        items: [
-          { id: 'ch-1', name: 'ops-mail', type: 'email', min_severity: 'warning' },
-          { id: `ch-${SECRET}`, name: `chan-${SECRET}`, type: 'webhook', min_severity: 'info' },
-        ],
-      })
+      if (init.headers['X-API-Key'] === SECRET) {
+        return jsonResponse(200, sendContextResult({
+          channels: [
+            { id: 'ch-1', name: 'ops-mail', type: 'email', min_severity: 'warning' },
+            { id: `ch-${SECRET}`, name: `chan-${SECRET}`, type: 'webhook', min_severity: 'info' },
+          ],
+        }))
+      }
+      return jsonResponse(401, { error: { code: 'unauthorized', message: `bad key ${SECRET2}` } })
     }, async () => {
       const res = routeResponse()
       await route.handler(routeRequest('GET'), res)
       assert.equal(res.status, 200)
       assert.equal(res.headers['content-type'], 'application/json; charset=utf-8')
       assert.equal(res.headers['cache-control'], 'no-store')
-      assert.equal(calls.length, 1)
-      assert.equal(calls[0].url, `${BASE_URL}/send/channels`)
-      assert.equal(calls[0].init.headers['X-API-Key'], SECRET)
+      assert.equal(calls.length, 2)
+      assert.ok(calls.every(call => call.url === `${BASE_URL}/send/context`))
+      assert.ok(calls.every(call => call.init.method === 'GET'))
       assert.equal(res.raw.includes(SECRET), false)
-      assert.equal(res.body.items.length, 2)
-      assert.deepEqual(res.body.items[0], { id: 'ch-1', name: 'ops-mail', type: 'email', minSeverity: 'warning' })
-      assert.equal(res.body.items[1].name, 'chan-***')
+      assert.equal(res.raw.includes(SECRET2), false)
+      assert.equal(res.body.contexts.length, 2)
+      assert.equal(res.body.contexts[0].alias, 'primary')
+      assert.equal(res.body.contexts[0].ok, true)
+      assert.deepEqual(res.body.contexts[0].key, { id: 'key-001', name: 'production-sender', hint: 'nh_send_...a1b2' })
+      assert.deepEqual(res.body.contexts[0].application, { id: 'app-001', name: 'Ops Alerts' })
+      assert.deepEqual(res.body.contexts[0].route, { id: 'route-001', name: 'production-route', enabled: true })
+      assert.equal(res.body.contexts[0].items.length, 2)
+      assert.equal(res.body.contexts[0].items[1].name, 'chan-***')
+      assert.equal(res.body.contexts[1].alias, 'secondary')
+      assert.equal(res.body.contexts[1].ok, false)
+      assert.equal(res.body.contexts[1].error.code, 'NOTIFY_HUB_UNAUTHORIZED')
+      assert.match(res.body.contexts[1].error.message, /\*\*\*/)
     })
   }
 
   {
     const { routes } = mountPlugin({}, { withWebServer: true })
-    const route = routes.get('/api/dsh-notify-hub/channels')
+    const route = routes.get('/api/dsh-notify-hub/context')
     let calls = 0
     await withGlobalFetch(async () => {
       calls += 1
-      return jsonResponse(200, { items: [] })
+      return jsonResponse(200, sendContextResult())
     }, async () => {
       const res = routeResponse()
       await route.handler(routeRequest('GET'), res)
@@ -1463,11 +1698,11 @@ function routeResponse() {
   {
     const { routes } = mountPlugin({
       baseUrl: 'http://notify.example.com',
-      sendKey: SECRET,
+      keys: [{ alias: 'default', key: SECRET }],
       timeoutSeconds: 30,
       maxRetries: 0,
     }, { withWebServer: true })
-    const route = routes.get('/api/dsh-notify-hub/channels')
+    const route = routes.get('/api/dsh-notify-hub/context')
     const res = routeResponse()
     await route.handler(routeRequest('GET'), res)
     assert.equal(res.status, 400)
@@ -1476,17 +1711,24 @@ function routeResponse() {
   }
 
   {
-    const { routes } = mountPlugin(goodConfig, { withWebServer: true })
-    const route = routes.get('/api/dsh-notify-hub/channels')
-    await withGlobalFetch(async () => jsonResponse(401, {
-      error: { code: 'unauthorized', message: `bad key ${SECRET}` },
+    const { routes } = mountPlugin({
+      baseUrl: BASE_URL,
+      keys: [{ alias: 'default', key: SECRET }],
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    }, { withWebServer: true })
+    const route = routes.get('/api/dsh-notify-hub/context')
+    await withGlobalFetch(async () => jsonResponse(500, {
+      error: { code: 'internal_error', message: `upstream exploded ${SECRET}` },
     }), async () => {
       const res = routeResponse()
       await route.handler(routeRequest('GET'), res)
-      assert.equal(res.status, 502)
-      assert.equal(res.body.error.code, 'NOTIFY_HUB_UNAUTHORIZED')
+      assert.equal(res.status, 200)
+      assert.equal(res.body.contexts.length, 1)
+      assert.equal(res.body.contexts[0].ok, false)
+      assert.equal(res.body.contexts[0].error.code, 'NOTIFY_HUB_UNAVAILABLE')
       assert.equal(res.raw.includes(SECRET), false)
-      assert.match(res.body.error.message, /\*\*\*/)
+      assert.match(res.body.contexts[0].error.message, /\*\*\*/)
     })
   }
 }
@@ -1516,7 +1758,7 @@ function routeResponse() {
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   assert.match(patch, /id:\s*notify-hub/)
   assert.match(patch, /name:\s*'@fei-ai-hub\/dsh-notify-hub'/)
-  for (const field of ['baseUrl', 'sendKey', 'timeoutSeconds', 'maxRetries']) {
+  for (const field of ['baseUrl', 'keys', 'timeoutSeconds', 'maxRetries']) {
     assert.match(patch, new RegExp(`${field}:`))
   }
 
@@ -1542,6 +1784,7 @@ function routeResponse() {
         },
       },
     },
+    URL,
   }
   vm.runInNewContext(source, sandbox, { filename: 'client.js' })
   assert.equal(loaded.id, '@fei-ai-hub/dsh-notify-hub')
@@ -1597,7 +1840,7 @@ function routeResponse() {
   const en = dictionaries.find(item => item.lang === 'en').dict
   const zh = dictionaries.find(item => item.lang === 'zh').dict
   boundEn = en
-  for (const key of ['summary', 'baseUrl', 'sendKey', 'sendKeyHint', 'clearKey', 'save', 'check', 'urlEndpoint']) {
+  for (const key of ['summary', 'baseUrl', 'keys', 'keyAlias', 'keySecret', 'keySecretHint', 'addKey', 'removeKey', 'save', 'refresh', 'urlEndpoint', 'applicationLabel', 'routeLabel']) {
     assert.equal(typeof en[key], 'string', `en.${key}`)
     assert.equal(typeof zh[key], 'string', `zh.${key}`)
   }
@@ -1630,7 +1873,12 @@ function routeResponse() {
         status: 'ready',
         revision: 3,
         writable: true,
-        value: { baseUrl: 'https://notify.example.com', timeoutSeconds: 25, maxRetries: 2 },
+        value: {
+          baseUrl: 'https://notify.example.com',
+          keys: [{ alias: 'primary' }, { alias: 'secondary' }],
+          timeoutSeconds: 25,
+          maxRetries: 2,
+        },
       },
       mutate: async () => true,
     },
@@ -1648,18 +1896,236 @@ function routeResponse() {
     return found
   }
   const nodes = collect(page)
-  const password = nodes.find(node => node.type === 'input' && node.props.type === 'password')
-  assert.ok(password)
-  assert.equal(password.props.value, '')
-  assert.equal(password.props.autoComplete, 'new-password')
+  const passwords = nodes.filter(node => node.type === 'input' && node.props.type === 'password')
+  assert.equal(passwords.length, 2)
+  for (const password of passwords) {
+    assert.equal(password.props.value, '')
+    assert.equal(password.props.autoComplete, 'new-password')
+  }
   assert.equal(JSON.stringify(page).includes(SECRET), false)
+  const aliasInputs = nodes.filter(node => node.type === 'input' && String(node.props.id).startsWith('dsh-notify-hub-key-alias-'))
+  assert.equal(aliasInputs.length, 2)
+  assert.equal(aliasInputs[0].props.value, 'primary')
+  assert.equal(aliasInputs[1].props.value, 'secondary')
   const urlInput = nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-base-url')
   assert.ok(urlInput)
   assert.equal(urlInput.props.type, 'url')
   const buttons = nodes.filter(node => node.type === 'button')
   assert.ok(buttons.some(button => button.props.children === en.save))
-  assert.ok(buttons.some(button => button.props.children === en.clearKey))
-  assert.ok(buttons.some(button => button.props.children === en.check))
+  assert.ok(buttons.some(button => button.props.children === en.addKey))
+  assert.ok(buttons.some(button => button.props.children === en.refresh))
+  assert.equal(buttons.filter(button => button.props.children === en.removeKey).length, 2)
+  assert.ok(source.includes('/api/dsh-notify-hub/context'))
+  assert.ok(source.includes('contextLine'))
+  assert.ok(source.includes('loadContexts'))
+}
+
+{
+  // Stateful hook harness: verify automatic context rendering and multi-key save ops.
+  const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  let loaded
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(definition) {
+          loaded = definition
+        },
+      },
+    },
+    fetch: (...args) => globalThis.fetch(...args),
+    URL,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  const stateSlots = []
+  const effectSlots = new Map()
+  let cursor = 0
+  let effectCursor = 0
+  let pendingEffects = []
+  let dirty = false
+  const ReactHarness = {
+    createElement(type, props, ...children) {
+      return { type, props: props ?? {}, children }
+    },
+    useState(initial) {
+      const index = cursor++
+      if (index >= stateSlots.length) {
+        stateSlots[index] = typeof initial === 'function' ? initial() : initial
+      }
+      const set = value => {
+        const previous = stateSlots[index]
+        const next = typeof value === 'function' ? value(previous) : value
+        if (!Object.is(previous, next)) {
+          stateSlots[index] = next
+          dirty = true
+        }
+      }
+      return [stateSlots[index], set]
+    },
+    useEffect(fn, deps) {
+      const index = effectCursor++
+      const previous = effectSlots.get(index)
+      const changed = !previous
+        || !deps
+        || deps.length !== previous.deps.length
+        || deps.some((dep, i) => !Object.is(dep, previous.deps[i]))
+      if (changed) {
+        effectSlots.set(index, { deps })
+        pendingEffects.push(fn)
+      }
+    },
+  }
+  const plugin = loaded.factory(id => {
+    assert.equal(id, 'react')
+    return ReactHarness
+  })
+  let boundEn
+  let slotRegistration
+  const dictionaries = []
+  const context = {
+    effect(fn) {
+      const dispose = fn()
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    locale: {
+      register(ns, lang, dict) {
+        dictionaries.push({ ns, lang, dict })
+        return () => {}
+      },
+      bind() {
+        return key => boundEn?.[key] ?? key
+      },
+    },
+    slots: {
+      inject(name, callback) {
+        callback()
+        return () => {}
+      },
+      register(spec, render) {
+        slotRegistration = { spec, render }
+        return () => {}
+      },
+    },
+  }
+  plugin.apply(context)
+  boundEn = dictionaries.find(item => item.lang === 'en').dict
+  const t = key => boundEn?.[key] ?? key
+  let currentProps
+  function renderTree() {
+    cursor = 0
+    effectCursor = 0
+    pendingEffects = []
+    let node = slotRegistration.render(currentProps)
+    while (node && typeof node.type === 'function') node = node.type(node.props)
+    const effects = pendingEffects
+    pendingEffects = []
+    for (const effect of effects) effect()
+    return node
+  }
+  function collect(node, found = []) {
+    if (node === null || node === undefined) return found
+    if (Array.isArray(node)) {
+      for (const child of node) collect(child, found)
+      return found
+    }
+    if (typeof node !== 'object') return found
+    found.push(node)
+    if (node.children !== undefined) collect(node.children, found)
+    return found
+  }
+  async function settle(predicate) {
+    let tree = renderTree()
+    for (let i = 0; i < 40; i++) {
+      if (dirty) {
+        dirty = false
+        tree = renderTree()
+      }
+      if (predicate(tree)) return tree
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    return tree
+  }
+
+  const mutateCalls = []
+  const form = {
+    state: {
+      status: 'ready',
+      revision: 1,
+      writable: true,
+      value: {
+        baseUrl: 'https://notify.example.com',
+        keys: [{ alias: 'primary' }, { alias: 'secondary' }],
+        timeoutSeconds: 25,
+        maxRetries: 2,
+      },
+    },
+    async mutate(ops, revision) {
+      mutateCalls.push({ ops, revision })
+      return true
+    },
+  }
+  currentProps = { view: 'page', form, t }
+  const contextCalls = []
+  await withGlobalFetch(async (url, init) => {
+    contextCalls.push({ url, init })
+    return jsonResponse(200, {
+      contexts: [
+        {
+          alias: 'primary',
+          ok: true,
+          key: { id: 'k1', name: 'key-one', hint: 'nh_...1' },
+          application: { id: 'a1', name: 'Ops Alerts' },
+          route: { id: 'r1', name: 'primary-route', enabled: true },
+          items: [],
+        },
+        {
+          alias: 'secondary',
+          ok: true,
+          key: { id: 'k2', name: 'key-two', hint: 'nh_...2' },
+          application: { id: 'a2', name: 'Billing' },
+          route: { id: 'r2', name: 'billing-route', enabled: false },
+          items: [],
+        },
+      ],
+    })
+  }, async () => {
+    const tree = await settle(node => JSON.stringify(node).includes('Ops Alerts') && JSON.stringify(node).includes('Billing'))
+    const text = JSON.stringify(tree)
+    assert.equal(contextCalls[0].url, '/api/dsh-notify-hub/context')
+    assert.ok(text.includes('Ops Alerts'))
+    assert.ok(text.includes('primary-route'))
+    assert.ok(text.includes('Billing'))
+    assert.ok(text.includes('billing-route'))
+    assert.ok(text.includes(t('routeDisabled')))
+
+    let nodes = collect(tree)
+    nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-key-alias-0')
+      .props.onChange({ target: { value: 'renamed' } })
+    nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-key-secret-1')
+      .props.onChange({ target: { value: 'new-key-value' } })
+    nodes.find(node => node.type === 'button' && node.props.children === boundEn.addKey)
+      .props.onClick()
+    await settle(node => collect(node).some(item => item.type === 'input' && item.props.id === 'dsh-notify-hub-key-alias-2'))
+
+    nodes = collect(renderTree())
+    nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-key-alias-2')
+      .props.onChange({ target: { value: 'new-alias' } })
+    nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-key-secret-2')
+      .props.onChange({ target: { value: 'new-key-2' } })
+    nodes = collect(renderTree())
+    nodes.find(node => node.type === 'button' && node.props.children === boundEn.save)
+      .props.onClick()
+    await settle(() => mutateCalls.length > 0)
+
+    assert.equal(mutateCalls.length, 1)
+    const ops = mutateCalls[0].ops
+    assert.equal(ops[0].op, 'set')
+    assert.equal(ops[0].path.join('/'), 'baseUrl')
+    assert.equal(ops[0].value, 'https://notify.example.com')
+    assert.ok(ops.some(op => op.op === 'set' && op.path.join('/') === 'keys/0/alias' && op.value === 'renamed'))
+    assert.equal(ops.some(op => op.op === 'set' && op.path.join('/') === 'keys/0/key'), false)
+    assert.ok(ops.some(op => op.op === 'set' && op.path.join('/') === 'keys/1/key' && op.value === 'new-key-value'))
+    assert.ok(ops.some(op => op.op === 'set' && op.path.join('/') === 'keys/2' && op.value.alias === 'new-alias' && op.value.key === 'new-key-2'))
+  })
 }
 
 console.log('smoke: all assertions passed')

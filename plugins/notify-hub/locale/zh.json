@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "notify-hub 通知",
-    "description": "通过 notify-hub 发送通知并查看可用渠道，支持在 Plugins 页配置服务地址与只写发送密钥。",
+    "description": "通过 notify-hub 发送通知并查看应用、任务路由与可用渠道，支持在 Plugins 页配置多个发送密钥及其别名。",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -5,7 +5,7 @@
 
 export const DEFAULTS = Object.freeze({
   baseUrl: '',
-  sendKey: '',
+  keys: [],
   timeoutSeconds: 25,
   maxRetries: 2,
 })
@@ -21,6 +21,8 @@ export const MAX_CONTENT_RUNES = 100_000
 export const MAX_METADATA_BYTES = 64 * 1024
 export const MAX_IDEMPOTENCY_KEY_RUNES = 200
 export const MAX_SEND_KEY_CHARS = 4096
+export const MAX_KEY_ALIAS_RUNES = 64
+export const MAX_KEYS = 50
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 const MAX_RETRY_AFTER_MS = 30_000
@@ -73,9 +75,12 @@ function invalidResponse(message, status) {
 }
 
 export function redactSecret(text, secret) {
-  const value = String(text ?? '')
-  if (typeof secret !== 'string' || secret === '') return value
-  return value.split(secret).join('***')
+  let value = String(text ?? '')
+  const secrets = Array.isArray(secret) ? secret : [secret]
+  for (const item of secrets) {
+    if (typeof item === 'string' && item !== '') value = value.split(item).join('***')
+  }
+  return value
 }
 
 function truncate(value, maxChars) {
@@ -142,7 +147,7 @@ export function normalizeBaseUrl(value) {
 
   let path = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '')
   if (path === '') path = ''
-  if (path.endsWith('/notifications') || path.endsWith('/send/channels')) {
+  if (path.endsWith('/notifications') || path.endsWith('/send/context') || path.endsWith('/send/channels')) {
     throw configError('notify-hub base URL must be the server origin or end with /api/v1, not an endpoint path.')
   }
   if (!path.endsWith('/api/v1')) path = `${path}/api/v1`
@@ -153,41 +158,76 @@ function readRawConfig(config) {
   const source = isRecord(config) ? config : {}
   return {
     baseUrl: fieldValue(source.baseUrl, DEFAULTS.baseUrl),
-    sendKey: fieldValue(source.sendKey, DEFAULTS.sendKey),
+    keys: fieldValue(source.keys, DEFAULTS.keys),
     timeoutSeconds: fieldValue(source.timeoutSeconds, DEFAULTS.timeoutSeconds),
     maxRetries: fieldValue(source.maxRetries, DEFAULTS.maxRetries),
   }
 }
 
 /**
- * Best-effort read of the configured send key for redacting unexpected errors.
- * Never throws and never validates; only string values are returned.
+ * Best-effort read of all configured send key secrets for redacting unexpected errors.
+ * Never throws and never validates; only non-empty string values are returned.
  * @param {object} config - plugin Config.
- * @returns {string} trimmed key, or '' when unavailable.
+ * @returns {string[]} trimmed keys.
  */
-export function readConfiguredSendKey(config) {
+export function readConfiguredSendKeys(config) {
   try {
     const source = isRecord(config) ? config : {}
-    const value = fieldValue(source.sendKey, '')
-    return typeof value === 'string' ? value.trim() : ''
+    const raw = fieldValue(source.keys, [])
+    if (!Array.isArray(raw)) return []
+    return raw.flatMap(item => {
+      if (!isRecord(item) || typeof item.key !== 'string') return []
+      const key = item.key.trim()
+      return key === '' ? [] : [key]
+    })
   } catch {
-    return ''
+    return []
   }
 }
 
 /**
- * Read and validate a live plugin Config snapshot.
+ * Read and validate the configured key/alias list.
  * @param {object} config - plugin Config (may contain volatile getters).
- * @returns {{baseUrl: string, sendKey: string, timeoutMs: number, maxRetries: number}}
+ * @returns {{alias: string, key: string}[]}
  */
-export function resolveClientConfig(config) {
+export function listConfiguredKeys(config) {
+  const raw = readRawConfig(config).keys
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw)) throw configError('notify-hub keys must be an array.')
+  if (raw.length > MAX_KEYS) throw configError(`notify-hub supports at most ${MAX_KEYS} send keys.`)
+  const entries = []
+  const aliases = new Set()
+  raw.forEach((item, index) => {
+    if (!isRecord(item)) throw configError(`notify-hub keys[${index}] must be an object.`)
+    const alias = typeof item.alias === 'string' ? item.alias.trim() : ''
+    const key = typeof item.key === 'string' ? item.key.trim() : ''
+    if (alias === '') throw configError(`notify-hub keys[${index}].alias must be a non-empty string.`)
+    if (runeCount(alias) > MAX_KEY_ALIAS_RUNES) {
+      throw configError(`notify-hub keys[${index}].alias must be at most ${MAX_KEY_ALIAS_RUNES} characters.`)
+    }
+    if (hasControlCharacters(alias)) throw configError(`notify-hub keys[${index}].alias must not contain control characters.`)
+    if (aliases.has(alias)) throw configError(`notify-hub send key alias "${alias}" is duplicated.`)
+    if (key === '') throw configError(`notify-hub keys[${index}].key must be a non-empty string.`)
+    if (key.length > MAX_SEND_KEY_CHARS) {
+      throw configError(`notify-hub send key must be at most ${MAX_SEND_KEY_CHARS} characters.`)
+    }
+    if (hasControlCharacters(key)) throw configError('notify-hub send key contains control characters.')
+    aliases.add(alias)
+    entries.push({ alias, key })
+  })
+  return entries
+}
+
+/**
+ * Validate shared connection settings (base URL, timeout, retries).
+ * @param {object} config - plugin Config (may contain volatile getters).
+ * @returns {{baseUrl: string, timeoutMs: number, maxRetries: number}}
+ */
+export function resolveBaseConfig(config) {
   const raw = readRawConfig(config)
 
   if (raw.baseUrl !== '' && typeof raw.baseUrl !== 'string') {
     throw configError('notify-hub base URL must be a string.')
-  }
-  if (raw.sendKey !== '' && typeof raw.sendKey !== 'string') {
-    throw configError('notify-hub send key must be a string.')
   }
   const timeoutSeconds = raw.timeoutSeconds === undefined ? DEFAULTS.timeoutSeconds : raw.timeoutSeconds
   if (!Number.isInteger(timeoutSeconds)
@@ -201,28 +241,58 @@ export function resolveClientConfig(config) {
   }
 
   const rawBaseUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : ''
-  const sendKey = typeof raw.sendKey === 'string' ? raw.sendKey.trim() : ''
-  if (rawBaseUrl === '' && sendKey === '') {
-    throw notConfigured('notify-hub is not configured. Set the base URL and send key in the DSH Plugins page.')
-  }
   if (rawBaseUrl === '') {
     throw notConfigured('notify-hub base URL is not configured. Set it in the DSH Plugins page.')
   }
-  if (sendKey === '') {
-    throw notConfigured('notify-hub send key is not configured. Set it in the DSH Plugins page.')
-  }
-  if (sendKey.length > MAX_SEND_KEY_CHARS) {
-    throw configError(`notify-hub send key must be at most ${MAX_SEND_KEY_CHARS} characters.`)
-  }
-  if (hasControlCharacters(sendKey)) {
-    throw configError('notify-hub send key contains control characters.')
-  }
-
   return {
     baseUrl: normalizeBaseUrl(rawBaseUrl),
-    sendKey,
     timeoutMs: timeoutSeconds * 1000,
     maxRetries,
+  }
+}
+
+/**
+ * Read and validate a live plugin Config snapshot, selecting a send key by alias.
+ * @param {object} config - plugin Config (may contain volatile getters).
+ * @param {string} [alias] - configured send key alias; required when multiple keys exist.
+ * @returns {{baseUrl: string, alias: string, sendKey: string, timeoutMs: number, maxRetries: number}}
+ */
+export function resolveClientConfig(config, alias) {
+  const base = resolveBaseConfig(config)
+  const entries = listConfiguredKeys(config)
+  if (entries.length === 0) {
+    throw notConfigured('notify-hub send key is not configured. Add a send key in the DSH Plugins page.')
+  }
+  let requestedAlias = ''
+  if (alias !== undefined && alias !== null) {
+    if (typeof alias !== 'string') throw configError('notify-hub send key alias must be a string.')
+    requestedAlias = alias.trim()
+  }
+  let entry
+  if (requestedAlias !== '') {
+    entry = entries.find(item => item.alias === requestedAlias)
+    if (!entry) {
+      const available = entries.map(item => item.alias).join(', ')
+      throw new NotifyHubClientError(
+        'NOTIFY_HUB_ALIAS_NOT_FOUND',
+        `notify-hub send key alias "${requestedAlias}" is not configured (available: ${available}).`,
+      )
+    }
+  } else if (entries.length === 1) {
+    entry = entries[0]
+  } else {
+    const available = entries.map(item => item.alias).join(', ')
+    throw new NotifyHubClientError(
+      'NOTIFY_HUB_ALIAS_REQUIRED',
+      `Multiple notify-hub send keys are configured; specify alias (available: ${available}).`,
+    )
+  }
+  return {
+    baseUrl: base.baseUrl,
+    alias: entry.alias,
+    sendKey: entry.key,
+    timeoutMs: base.timeoutMs,
+    maxRetries: base.maxRetries,
   }
 }
 
@@ -572,11 +642,9 @@ function parseNotificationResponse(data, secret) {
   return result
 }
 
-function parseChannelsResponse(data, secret) {
-  if (!isRecord(data) || !Array.isArray(data.items)) {
-    throw invalidResponse('notify-hub channels response is missing an items array')
-  }
-  return data.items.map((item, index) => {
+function parseChannels(items, secret) {
+  if (!Array.isArray(items)) throw invalidResponse('notify-hub channels list is missing')
+  return items.map((item, index) => {
     if (!isRecord(item)) throw invalidResponse(`notify-hub channel ${index} is not an object`)
     if (typeof item.id !== 'string' || typeof item.name !== 'string' || typeof item.type !== 'string') {
       throw invalidResponse(`notify-hub channel ${index} is missing id, name, or type`)
@@ -591,6 +659,49 @@ function parseChannelsResponse(data, secret) {
       minSeverity: item.min_severity,
     }
   })
+}
+
+export function parseSendContextResponse(data, secret) {
+  if (!isRecord(data)) throw invalidResponse('notify-hub send context response is not an object')
+  for (const field of [
+    'key_id', 'key_name', 'key_hint',
+    'application_id', 'application_name',
+    'route_id', 'route_name',
+  ]) {
+    if (typeof data[field] !== 'string') {
+      throw invalidResponse(`notify-hub send context response is missing ${field}`)
+    }
+  }
+  if (typeof data.route_enabled !== 'boolean') {
+    throw invalidResponse('notify-hub send context response is missing route_enabled')
+  }
+  if (data.expires_at !== null && data.expires_at !== undefined && typeof data.expires_at !== 'string') {
+    throw invalidResponse('notify-hub send context response has an invalid expires_at')
+  }
+  if (!Array.isArray(data.channels)) {
+    throw invalidResponse('notify-hub send context response is missing channels')
+  }
+  const key = {
+    id: safeToken(data.key_id, secret),
+    name: safeToken(data.key_name, secret),
+    hint: safeToken(data.key_hint, secret),
+  }
+  if (typeof data.expires_at === 'string' && data.expires_at !== '') {
+    key.expiresAt = safeToken(data.expires_at, secret, 100)
+  }
+  return {
+    key,
+    application: {
+      id: safeToken(data.application_id, secret),
+      name: safeToken(data.application_name, secret),
+    },
+    route: {
+      id: safeToken(data.route_id, secret),
+      name: safeToken(data.route_name, secret),
+      enabled: data.route_enabled,
+    },
+    items: parseChannels(data.channels, secret),
+  }
 }
 
 function classifyNonSuccess(response, text, secret, expectedStatus) {
@@ -664,12 +775,12 @@ export async function sendNotification(resolvedConfig, prepared, options = {}) {
 }
 
 /**
- * List the enabled channels available to the configured send key's route.
+ * Query the current key, application, bound route, and enabled channels.
  * @param {{baseUrl: string, sendKey: string, timeoutMs: number, maxRetries: number}} resolvedConfig
  * @param {{signal?: AbortSignal, fetch?: Function, sleep?: Function, random?: Function}} options
- * @returns {Promise<{items: Array<{id: string, name: string, type: string, minSeverity: string}>}>}
+ * @returns {Promise<{key: object, application: {id: string, name: string}, route: {id: string, name: string, enabled: boolean}, items: Array<{id: string, name: string, type: string, minSeverity: string}>}>}
  */
-export async function listChannels(resolvedConfig, options = {}) {
+export async function getSendContext(resolvedConfig, options = {}) {
   const fetchImpl = options.fetch ?? globalThis.fetch
   if (typeof fetchImpl !== 'function') {
     throw new NotifyHubClientError('NOTIFY_HUB_NETWORK', 'No fetch implementation is available.', { retryable: true })
@@ -677,7 +788,7 @@ export async function listChannels(resolvedConfig, options = {}) {
   const sleep = options.sleep ?? defaultSleep
   const random = options.random ?? Math.random
   const signal = options.signal
-  const url = `${resolvedConfig.baseUrl}/send/channels`
+  const url = `${resolvedConfig.baseUrl}/send/context`
 
   return withRetries(async () => {
     const { response, text } = await fetchResponse({
@@ -699,9 +810,9 @@ export async function listChannels(resolvedConfig, options = {}) {
     try {
       data = JSON.parse(text)
     } catch {
-      throw invalidResponse('notify-hub returned invalid JSON for the channel list', response.status)
+      throw invalidResponse('notify-hub returned invalid JSON for the send context', response.status)
     }
-    return { items: parseChannelsResponse(data, resolvedConfig.sendKey) }
+    return parseSendContextResponse(data, resolvedConfig.sendKey)
   }, {
     maxRetries: resolvedConfig.maxRetries,
     signal,

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "notify-hub notifications",
-    "description": "Sends notifications through notify-hub and lists available channels, with live Plugins-page configuration for the server URL and write-only send key.",
+    "description": "Sends notifications through notify-hub and shows the application, task route, and available channels, with live Plugins-page configuration for multiple send keys and aliases.",
     "detail": "docs/DETAIL.md"
   }
 }
