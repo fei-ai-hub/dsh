@@ -3,6 +3,6 @@
       name: '@fei-ai-hub/dsh-notify-hub'
       config:
         baseUrl: ''
-        sendKey: ''
+        keys: []
         timeoutSeconds: 25
         maxRetries: 2

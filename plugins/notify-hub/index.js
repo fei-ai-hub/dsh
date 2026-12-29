@@ -10,10 +10,12 @@ import {
   NotifyHubInputError,
   SEVERITIES,
   TIMEOUT_SECONDS,
-  listChannels,
+  getSendContext,
+  listConfiguredKeys,
   prepareSendInput,
-  readConfiguredSendKey,
+  readConfiguredSendKeys,
   redactSecret,
+  resolveBaseConfig,
   resolveClientConfig,
   sendNotification,
 } from './notify-hub-client.js'
@@ -23,7 +25,10 @@ try {
   const { default: z } = await import('@deepseek-ai/schemastery')
   Config = z.object({
     baseUrl: z.string().default(DEFAULTS.baseUrl).volatile(),
-    sendKey: z.string().default(DEFAULTS.sendKey).role('secret').volatile(),
+    keys: z.array(z.object({
+      alias: z.string().default(''),
+      key: z.string().default('').role('secret'),
+    })).default([]).volatile(),
     timeoutSeconds: z.number()
       .step(1)
       .min(TIMEOUT_SECONDS.min)
@@ -45,8 +50,9 @@ export { Config }
 export const name = 'notify-hub'
 export const inject = ['tools']
 
-const ROUTE_PATH = '/api/dsh-notify-hub/channels'
+const ROUTE_PATH = '/api/dsh-notify-hub/context'
 const GENERATED_IDEMPOTENCY_PREFIX = 'dsh-'
+const ALIAS_PARAMETER_DESCRIPTION = 'Optional configured send key alias. Required when multiple send keys are configured; may be omitted when only one key is configured.'
 
 /** Expected notify-hub tool failure carrying a stable machine-routable code. */
 class NotifyHubError extends HarnessError {
@@ -58,7 +64,7 @@ class NotifyHubError extends HarnessError {
   }
 }
 
-function throwToolError(error, signal, secret) {
+function throwToolError(error, signal, secrets) {
   const domainError = error instanceof NotifyHubInputError || error instanceof NotifyHubClientError
   if (!domainError && (error?.name === 'AbortError' || signal?.aborted)) throw error
   if (error instanceof NotifyHubInputError) {
@@ -72,11 +78,11 @@ function throwToolError(error, signal, secret) {
     })
   }
   if (error instanceof HarnessError) throw error
-  const detail = redactSecret(String(error?.message ?? error), secret).slice(0, 500)
+  const detail = redactSecret(String(error?.message ?? error), secrets).slice(0, 500)
   const safeCause = new Error(detail)
   if (error && typeof error === 'object') {
     if (typeof error.name === 'string' && error.name !== '') safeCause.name = error.name
-    if (typeof error.stack === 'string') safeCause.stack = redactSecret(error.stack, secret)
+    if (typeof error.stack === 'string') safeCause.stack = redactSecret(error.stack, secrets)
   }
   throw new NotifyHubError(
     'NOTIFY_HUB_INTERNAL',
@@ -115,6 +121,10 @@ function createSendTool(readConfig) {
       idempotencyKey: {
         type: 'string',
         description: 'Optional stable idempotency key (at most 200 characters) for the business event. All retries of this call reuse it; when omitted, the plugin generates one for this call and returns it.',
+      },
+      alias: {
+        type: 'string',
+        description: ALIAS_PARAMETER_DESCRIPTION,
       },
     },
     output: {
@@ -181,15 +191,16 @@ function createSendTool(readConfig) {
           title: args.title,
           severity: args.severity,
           ...(args.idempotencyKey === undefined ? {} : { idempotencyKey: args.idempotencyKey }),
+          ...(args.alias === undefined ? {} : { alias: args.alias }),
         },
       }
     },
     async execute(args, exec) {
-      let secret = ''
+      let secrets = []
       try {
         const rawConfig = readConfig()
-        secret = readConfiguredSendKey(rawConfig)
-        const resolved = resolveClientConfig(rawConfig)
+        secrets = readConfiguredSendKeys(rawConfig)
+        const resolved = resolveClientConfig(rawConfig, args.alias)
         const prepared = prepareSendInput({
           ...args,
           idempotencyKey: args.idempotencyKey === undefined
@@ -198,7 +209,7 @@ function createSendTool(readConfig) {
         })
         return await sendNotification(resolved, prepared, { signal: exec.signal })
       } catch (error) {
-        throwToolError(error, exec.signal, secret)
+        throwToolError(error, exec.signal, secrets)
       }
     },
   })
@@ -208,13 +219,48 @@ function createChannelsTool(readConfig) {
   return defineTool({
     name: 'notify_hub_channels',
     host: 'independent',
-    description: 'List the enabled notify-hub channels available to the configured send key, including each channel\'s id, name, type, and min_severity. Use it to check connectivity and routing context; it does not send a notification.',
-    parameters: {},
+    description: 'Inspect the configured notify-hub send key context: its key metadata, application, bound task route (including enabled state), and enabled route channels with min_severity. Use it to check connectivity and routing context; it does not send a notification.',
+    parameters: {
+      alias: {
+        type: 'string',
+        description: ALIAS_PARAMETER_DESCRIPTION,
+      },
+    },
     output: {
       schema: {
         type: 'object',
         additionalProperties: false,
         properties: {
+          key: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              id: { type: 'string', required: true },
+              name: { type: 'string', required: true },
+              hint: { type: 'string', required: true },
+              expiresAt: { type: 'string' },
+            },
+          },
+          application: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              id: { type: 'string', required: true },
+              name: { type: 'string', required: true },
+            },
+          },
+          route: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              id: { type: 'string', required: true },
+              name: { type: 'string', required: true },
+              enabled: { type: 'boolean', required: true },
+            },
+          },
           items: {
             type: 'array',
             required: true,
@@ -232,28 +278,38 @@ function createChannelsTool(readConfig) {
         },
       },
       render(_args, value) {
+        const lines = [
+          `Application: ${value.application.name || '(unknown)'} (${value.application.id})`,
+          `Route: ${value.route.name || '(unbound)'} (${value.route.id || 'none'})${value.route.enabled ? '' : ' [disabled]'}`,
+          `Key: ${value.key.name || '(unnamed)'} (${value.key.hint})${value.key.expiresAt === undefined ? '' : `, expires ${value.key.expiresAt}`}`,
+        ]
         if (value.items.length === 0) {
-          return [{ type: 'text', text: 'No enabled notify-hub channels are available to this send key.' }]
-        }
-        const lines = [`notify-hub channels (${value.items.length}):`]
-        for (const channel of value.items) {
-          lines.push(`- ${channel.name} (${channel.type}, ${channel.id}): min severity ${channel.minSeverity}`)
+          lines.push('No enabled notify-hub channels are available to this send key.')
+        } else {
+          lines.push(`notify-hub channels (${value.items.length}):`)
+          for (const channel of value.items) {
+            lines.push(`- ${channel.name} (${channel.type}, ${channel.id}): min severity ${channel.minSeverity}`)
+          }
         }
         return [{ type: 'text', text: lines.join('\n') }]
       },
     },
-    presentCall() {
-      return { card: 'generic', title: 'List notify-hub channels', kind: 'other' }
+    presentCall(args) {
+      return {
+        card: 'generic',
+        title: args?.alias === undefined ? 'Inspect notify-hub context' : `Inspect notify-hub context (${args.alias})`,
+        kind: 'other',
+      }
     },
-    async execute(_args, exec) {
-      let secret = ''
+    async execute(args, exec) {
+      let secrets = []
       try {
         const rawConfig = readConfig()
-        secret = readConfiguredSendKey(rawConfig)
-        const resolved = resolveClientConfig(rawConfig)
-        return await listChannels(resolved, { signal: exec.signal })
+        secrets = readConfiguredSendKeys(rawConfig)
+        const resolved = resolveClientConfig(rawConfig, args?.alias)
+        return await getSendContext(resolved, { signal: exec.signal })
       } catch (error) {
-        throwToolError(error, exec.signal, secret)
+        throwToolError(error, exec.signal, secrets)
       }
     },
   })
@@ -271,7 +327,7 @@ function jsonResponse(response, status, value, headers = {}) {
   response.end(body)
 }
 
-async function handleChannelsRequest(request, response, readConfig) {
+async function handleContextRequest(request, response, readConfig) {
   if (request.method !== 'GET') {
     jsonResponse(response, 405, {
       error: { code: 'method_not_allowed', message: 'Use GET.' },
@@ -279,9 +335,39 @@ async function handleChannelsRequest(request, response, readConfig) {
     return
   }
   try {
-    const resolved = resolveClientConfig(readConfig())
-    const result = await listChannels(resolved)
-    jsonResponse(response, 200, result)
+    const config = readConfig()
+    const base = resolveBaseConfig(config)
+    const entries = listConfiguredKeys(config)
+    if (entries.length === 0) {
+      throw new NotifyHubClientError(
+        'NOTIFY_HUB_NOT_CONFIGURED',
+        'notify-hub send key is not configured. Add a send key in the DSH Plugins page.',
+      )
+    }
+    const contexts = await Promise.all(entries.map(async entry => {
+      try {
+        const context = await getSendContext({
+          ...base,
+          alias: entry.alias,
+          sendKey: entry.key,
+        })
+        return { alias: entry.alias, ok: true, ...context }
+      } catch (error) {
+        if (error instanceof NotifyHubClientError) {
+          return {
+            alias: entry.alias,
+            ok: false,
+            error: { code: error.code, message: error.message },
+          }
+        }
+        return {
+          alias: entry.alias,
+          ok: false,
+          error: { code: 'NOTIFY_HUB_INTERNAL', message: 'Unexpected notify-hub error.' },
+        }
+      }
+    }))
+    jsonResponse(response, 200, { contexts })
   } catch (error) {
     if (error instanceof NotifyHubClientError) {
       const status = error.code === 'NOTIFY_HUB_NOT_CONFIGURED' || error.code === 'NOTIFY_HUB_CONFIG' ? 400 : 502
@@ -301,13 +387,13 @@ export function apply(ctx, config = {}) {
   ctx.tools.register(createSendTool(readConfig))
   ctx.tools.register(createChannelsTool(readConfig))
 
-  // The Web test route is optional so the tools also work in non-Web hosts.
+  // The Web context route is optional so the tools also work in non-Web hosts.
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
       path: ROUTE_PATH,
       auth: 'required',
-      handler: (request, response) => handleChannelsRequest(request, response, readConfig),
-    }), 'notify-hub: channels route')
+      handler: (request, response) => handleContextRequest(request, response, readConfig),
+    }), 'notify-hub: context route')
   })
 }
