@@ -1,12 +1,12 @@
 # IM 推送桥（IM push bridge）
 
-在 DSH 现有的 WebServer 上注册两个本地 HTTP 路由，让其他进程把文本推到已接入 DSH-IM 的聊天（例如微信机器人 wechat-pf）。
+在 DSH 现有的 WebServer 上注册本地 HTTP 路由，让其他进程把文本推到已接入 DSH-IM 的聊天（例如微信机器人 wechat-pf）。
 
 ## 依赖
 
 - **强依赖 DSH IM 插件**（`@xmanrui/dsh-im`）：本插件声明 `inject: ['webServer', 'dshIm']`，由 IM 插件提供 Host 的 `dshIm` 投递服务（`listBots` / `listTargets` / `send`）。
 - 本插件不负责连接 IM 平台，也不管理机器人凭据；这些由 IM 插件完成。
-- IM 插件缺失或未启用时，本插件会等待 `dshIm` 服务而不会激活；若服务在运行中消失，两个接口返回 `503 im-unavailable`。
+- IM 插件缺失或未启用时，本插件会等待 `dshIm` 服务而不会激活；若服务在运行中消失，接口返回 `503 im-unavailable`。
 
 ## 配置
 
@@ -24,7 +24,7 @@
 
 鉴权：`x-push-secret: <secret>` 或 `Authorization: Bearer <secret>`。
 
-`secret`、`aliases` 是 `.volatile()` 字段：保存后立即生效，无需重启插件。`secret` 是只写字段，页面永远不会回显已保存的值；留空保存表示保留原值，点“清除密钥”才会删除。未配置（或不足 16 字符）时两个接口都返回 `503 not-configured`。`path`、`allowRemote`、`maxBodyBytes` 是普通字段，修改后需要重启插件。
+`secret`、`aliases` 是 `.volatile()` 字段：保存后立即生效，无需重启插件。`secret` 是只写字段，页面永远不会回显已保存的值；留空保存表示保留原值，点“清除密钥”才会删除。未配置（或不足 16 字符）时接口都返回 `503 not-configured`。`path`、`allowRemote`、`maxBodyBytes` 是普通字段，修改后需要重启插件。
 
 ### `POST /api/dsh-im-push/send`
 
@@ -54,9 +54,13 @@ curl -X POST http://127.0.0.1:3179/api/dsh-im-push/send \
 
 列出当前的 target 候选、机器人和已配置别名，用于确定 `alias` / `target` / `bot` 的值。返回 `bots`、`aliases`、`targets`（含 `botId`、`targetId`、`kind`、`route`）和每个 bot 的读取失败信息 `failures`。
 
+### `POST /api/dsh-im-push/test`
+
+Plugins 页别名行的“测试发送”按钮使用，发送固定测试消息（`DSH push-bridge 测试消息 ✅`）。浏览器侧以 DSH 已登录 Web 会话调用（带有效 `x-push-secret` 也可），请求体只需 `{"alias":"wechat-pf"}`；别名缺失返回 `400 missing-alias`，不存在返回 `404 alias-not-found`。该接口不接受自定义文本，专用于验证目标可达。
+
 ## 安全
 
-- 路由挂在 DSH WebServer 上，而该服务可能被反向代理暴露到公网；密钥是唯一有效的门禁，请使用足够长的随机值。
+- 路由挂在 DSH WebServer 上，而该服务可能被反向代理暴露到公网；`/send` 以密钥为门禁，`/chats` 与 `/test` 还允许 DSH 已登录 Web 会话访问（有效密钥也可），请使用足够长的随机值。
 - 默认拒绝非回环来源，但这不能替代密钥：反向代理的请求本身来自回环地址。
 - 不要把 `secret` 写进公开的配置文件或提交到仓库。
 

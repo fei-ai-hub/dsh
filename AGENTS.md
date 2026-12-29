@@ -13,7 +13,7 @@
 - 仓库：`fei-ai-hub/dsh`，默认分支 `main`（public 仓库）。
 - 本项目是 DSH（DeepSeek Harness）插件集合与原生部署资料仓库，不是独立 HTTP 服务，当前没有 `Dockerfile`、`compose.yaml` 或 GHCR 镜像。
 - 目录：
-  - `plugins/im-push-bridge/`：DSH 插件 `@fei-ai-hub/dsh-im-push-bridge`，在 DSH WebServer 注册 `/api/dsh-im-push/send`、`/api/dsh-im-push/chats`，依赖 `@xmanrui/dsh-im` 提供的 `dshIm` 投递服务；文档见 `plugins/im-push-bridge/README.md`、`docs/DETAIL.md`。
+  - `plugins/im-push-bridge/`：DSH 插件 `@fei-ai-hub/dsh-im-push-bridge`，在 DSH WebServer 注册 `/api/dsh-im-push/send`、`/api/dsh-im-push/chats`、`/api/dsh-im-push/test`（Plugins 页“测试发送”按钮），依赖 `@xmanrui/dsh-im` 提供的 `dshIm` 投递服务；文档见 `plugins/im-push-bridge/README.md`、`docs/DETAIL.md`。
   - `plugins/notify-hub/`：DSH 插件 `@fei-ai-hub/dsh-notify-hub`，提供 `notify_hub_send`、`notify_hub_channels` 模型工具、Plugins 配置页与可选检查路由 `GET /api/dsh-notify-hub/channels`；文档见 `plugins/notify-hub/README.md`、`docs/DETAIL.md`。
   - `dsh-native-deploy/`：原生 DSH（非 Docker）部署操作手册、`native-helper/` 代理与自动登录 helper、systemd/Caddy 示例。
   - `scripts/`：插件版本与 npm 元数据校验、版本号更新、发布 PR 校验、release notes 生成、`npm pack` 内容检查与 release CI 门禁脚本。

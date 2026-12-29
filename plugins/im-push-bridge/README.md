@@ -6,7 +6,7 @@
 
 - **包名**：`@fei-ai-hub/dsh-im-push-bridge`
 - **强依赖**：`@xmanrui/dsh-im`（提供 Host 的 `dshIm` 投递服务）
-- **接口**：`POST /api/dsh-im-push/send`、`GET /api/dsh-im-push/chats`
+- **接口**：`POST /api/dsh-im-push/send`、`GET /api/dsh-im-push/chats`、`POST /api/dsh-im-push/test`（Plugins 页“测试发送”按钮使用）
 - **鉴权**：`x-push-secret: <secret>` 或 `Authorization: Bearer <secret>`
 - **推荐用法**：在 Plugins 页给目标配置别名，发送时用 `{"text":"...","alias":"wechat-pf"}`
 
