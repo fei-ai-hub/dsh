@@ -273,4 +273,45 @@ function response() {
   assert.deepEqual(chats.body.aliases, [{ name: 'wechat-pf', bot: 'wx_test', target: 'p2p:test' }])
 }
 
+// 15. the Web test endpoint sends the default message for a saved alias
+{
+  const { routes, sent } = harness({
+    secret: SECRET,
+    aliases: [{ name: 'wechat-pf', bot: 'wx_test', target: 'p2p:test' }],
+  }, {
+    listTargets: async () => [
+      { targetId: 'p2p:test', kind: 'user', route: {} },
+      { targetId: 'p2p:other', kind: 'user', route: {} },
+    ],
+  })
+
+  const route = routes.get('/api/dsh-im-push/test')
+  assert.ok(route, 'test route is registered')
+  assert.equal(route.auth({ headers: { 'x-push-secret': SECRET } }), 'anonymous')
+  assert.equal(route.auth({ headers: {} }), 'required')
+  assert.equal(route.auth({ headers: { 'x-push-secret': 'wrong' } }), 'required')
+
+  const res = response()
+  await route.handler(request('POST', JSON.stringify({ alias: 'wechat-pf' })), res)
+  assert.equal(res.status, 200)
+  assert.equal(res.body.sent, true)
+  assert.equal(res.body.alias, 'wechat-pf')
+  assert.equal(sent.at(-1).targetId, 'p2p:test')
+  assert.equal(sent.at(-1).text, 'DSH push-bridge 测试消息 ✅')
+
+  const missing = response()
+  await route.handler(request('POST', JSON.stringify({})), missing)
+  assert.equal(missing.status, 400)
+  assert.equal(missing.body.error.code, 'missing-alias')
+
+  const unknown = response()
+  await route.handler(request('POST', JSON.stringify({ alias: 'nope' })), unknown)
+  assert.equal(unknown.status, 404)
+  assert.equal(unknown.body.error.code, 'alias-not-found')
+
+  const wrongMethod = response()
+  await route.handler(request('GET'), wrongMethod)
+  assert.equal(wrongMethod.status, 405)
+}
+
 console.log('smoke: all assertions passed')

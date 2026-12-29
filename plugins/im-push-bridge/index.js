@@ -348,9 +348,80 @@ export function apply(ctx, config = {}) {
     })
   }
 
+  const test = async (request, response) => {
+    const settings = read()
+    if (!remoteAllowed(request, settings)) {
+      json(response, 403, { error: { code: 'forbidden', message: 'Remote callers are disabled.' } })
+      return
+    }
+    if (!usableSecret(settings)) {
+      notConfigured(response)
+      return
+    }
+    if (request.method !== 'POST') {
+      json(response, 405, { error: { code: 'method-not-allowed', message: 'Use POST.' } }, { allow: 'POST' })
+      return
+    }
+
+    const host = ctx.get('dshIm')
+    if (!host) {
+      json(response, 503, { error: { code: 'im-unavailable', message: 'The dshIm delivery service is not available.' } })
+      return
+    }
+
+    let payload
+    try {
+      payload = await readJson(request, settings.maxBodyBytes)
+    } catch (error) {
+      if (error instanceof RequestError) {
+        json(response, error.status, { error: { code: error.code, message: error.code } })
+        return
+      }
+      throw error
+    }
+
+    const aliasName = typeof payload?.alias === 'string' ? payload.alias.trim() : ''
+    if (!aliasName) {
+      json(response, 400, { error: { code: 'missing-alias', message: 'alias is required for test sends' } })
+      return
+    }
+    const aliases = normalizeAliases(settings.aliases)
+    const alias = aliases.find(item => item.name === aliasName)
+    if (!alias) {
+      json(response, 404, { error: { code: 'alias-not-found', message: `Unknown alias: ${aliasName}`, candidates: aliases.map(item => item.name) } })
+      return
+    }
+
+    let target
+    try {
+      target = await resolveDshImTarget(host, { bot: alias.bot, target: alias.target })
+    } catch (error) {
+      json(response, error.status ?? 409, {
+        error: { code: error.code, message: error.message, candidates: error.candidates ?? [] },
+      })
+      return
+    }
+
+    try {
+      const result = await host.send(target.botId, target.targetId, 'DSH push-bridge 测试消息 ✅', {})
+      json(response, 200, {
+        status: 'confirmed',
+        sent: result?.sent === true,
+        botId: target.botId,
+        targetId: target.targetId,
+        alias: aliasName,
+      })
+    } catch (error) {
+      json(response, DELIVERY_STATUS[error?.code] ?? 502, {
+        error: { code: error?.code ?? 'send-failed', message: String(error?.message ?? error) },
+      })
+    }
+  }
+
   return ctx.effect(() => {
     const disposers = [
       ctx.webServer.register({ kind: 'exact', path: `${base}/send`, auth: authorizeSend, handler: send }),
+      ctx.webServer.register({ kind: 'exact', path: `${base}/test`, auth: authorizeChats, handler: test }),
       ctx.webServer.register({ kind: 'exact', path: `${base}/chats`, auth: authorizeChats, handler: chats }),
     ]
     return () => {

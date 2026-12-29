@@ -241,11 +241,11 @@ window.__ModuleLoader__.load({
       const testSend = async (aliasName) => {
         setTestState(s => ({ ...s, [aliasName]: 'sending' }))
         try {
-          const res = await fetch('/api/dsh-im-push/send', {
+          const res = await fetch('/api/dsh-im-push/test', {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text: 'DSH push-bridge 测试消息 ✅', alias: aliasName }),
+            body: JSON.stringify({ alias: aliasName }),
           })
           const body = await res.json().catch(() => ({}))
           if (res.ok && body?.sent) {
