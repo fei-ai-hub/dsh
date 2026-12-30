@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "notify-hub notifications",
-    "description": "Sends notifications through notify-hub and shows the application, task route, and available channels, with live Plugins-page configuration for multiple send keys and aliases.",
+    "description": "Sends notifications through notify-hub, shows application and task route context, supports multiple send keys and aliases in the Plugins page, and optionally exposes an authenticated local HTTP send route.",
     "detail": "docs/DETAIL.md"
   }
 }

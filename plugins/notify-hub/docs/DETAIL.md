@@ -6,8 +6,9 @@
 
 - 模型工具 `notify_hub_send`：按发送密钥别名（`alias`）发送一条通知，返回通知 ID、整体状态、各渠道投递结果与幂等键。
 - 模型工具 `notify_hub_channels`：调用新版本 `GET /api/v1/send/context`，查看当前密钥的元数据、所属应用、绑定任务路由（含启用状态）及路由可用渠道与 `min_severity`。
-- Plugins 页实时配置：服务地址、多个发送密钥及其别名、单次请求超时、最大重试次数。
+- Plugins 页实时配置：服务地址、多个发送密钥及其别名、本地调用密钥、是否允许非回环来源、单次请求超时、最大重试次数。
 - 可选认证路由 `GET /api/dsh-notify-hub/context`：为已保存的每个发送密钥查询并返回应用、路由、密钥元数据和渠道信息，供配置页自动回显应用和路由。
+- 可选本地 HTTP 发送路由 `POST /api/dsh-notify-hub/send`：使用独立的 `localSecret` 鉴权，默认仅接受回环来源，供本机脚本、cron 或其他本地进程直接发送通知；复用与 `notify_hub_send` 相同的参数校验、别名解析、重试、幂等和错误码。
 - 配置页保存密钥后自动回显每个密钥的所属应用和任务路由；路由禁用或密钥无效时在对应行显示错误。
 
 不包含：管理员密钥操作、应用/路由/渠道管理、自动事件推送、通知记录持久化或定时任务。这些由 notify-hub 管理台和 DSH 其他能力负责。
@@ -20,7 +21,7 @@
   - `@deepseek-ai/dsh-tools`（`defineTool`、`ToolArgsError`）
   - `@deepseek-ai/dsh-error`（`HarnessError`）
 - 无状态工具库 `@deepseek-ai/schemastery` 声明在 `dependencies`（`~3.20.1`）。
-- Host 入口只强依赖 `tools` 服务；Web 上下文路由通过 `ctx.inject(['webServer'], ...)` 可选挂载，因此没有 WebServer 的宿主仍可使用两个工具。
+- Host 入口只强依赖 `tools` 服务；Web 上下文路由与本地 HTTP 发送路由均通过 `ctx.inject(['webServer'], ...)` 可选挂载，因此没有 WebServer 的宿主仍可使用两个工具。
 - 发送密钥必须由 notify-hub 管理员在创建应用、任务路由后生成并绑定到路由。
 
 ## 配置
@@ -31,14 +32,16 @@
 |---|---|---|---|
 | `baseUrl` | string | `''` | notify-hub 服务根地址或带路径前缀的 `/api/v1` 地址。也可在配置文件中写 `!!js` 等表达式，但 UI 表单编辑的是实时值。 |
 | `keys` | array<{ alias, key }> | `[]` | 发送密钥列表，最多 50 项。`alias` 为 1-64 字符的唯一别名（不能含控制字符）；`key` 为 `.role('secret')` 只写发送密钥，最长 4096 字符，不能含控制字符。整个数组为 `.volatile()`。 |
+| `localSecret` | string | `''` | 本地 HTTP 发送路由的独立调用密钥，`.role('secret')` 只写字段，长度 16-4096 字符且不能含控制字符；与 `keys[].key`（notify-hub 发送密钥）相互独立。未配置或长度不足时本地发送路由返回 `503 local_route_not_configured`。 |
+| `allowRemote` | boolean | `false` | 是否允许非回环来源调用本地 HTTP 发送路由。默认 `false` 仅允许 `127.0.0.0/8`、`::1` 和 IPv4 映射回环地址；即使启用也必须提供 `localSecret`。 |
 | `timeoutSeconds` | integer | `25` | 每次 HTTP 请求的超时秒数，范围 5-300。notify-hub 会等待渠道投递完成，建议不少于 25 秒。 |
 | `maxRetries` | integer | `2` | 首次请求之后的最大重试次数，范围 0-5。仅对可重试错误生效。 |
 
 说明：
 
 - 不再提供旧的单 `sendKey` 配置字段，也不做旧配置迁移。
-- `keys[].alias` 在配置内必须唯一（去除首尾空白后比较）；`keys[].key` 为只写字段。
-- DSH Settings 在把配置发给浏览器前会递归移除 `role('secret')` 字段（包括数组元素中的 `key`）；页面只收到别名列表和空白的密钥输入框，保存时通过 `mutate` 的 path op 更新单个 `alias` / `key` 或追加/删除列表项，不会覆盖未被页面收到的旧密钥。
+- `keys[].alias` 在配置内必须唯一（去除首尾空白后比较）；`keys[].key`、`localSecret` 均为只写字段，且 `localSecret` 不能与 `keys[].key` 混用。
+- DSH Settings 在把配置发给浏览器前会递归移除 `role('secret')` 字段（包括数组元素中的 `key` 和 `localSecret`）；页面只收到别名列表和空白的密钥输入框，保存时通过 `mutate` 的 path op 更新单个 `alias` / `key` / `localSecret` 或追加/删除列表项，不会覆盖未被页面收到的旧密钥。
 - `baseUrl` 规则：
   - 接受 `https://notify.example.com`、`https://notify.example.com/`、`https://notify.example.com/api/v1`，以及带路径前缀的 `https://example.com/notify/api/v1`；最终统一规范化为 `<origin><prefix>/api/v1`。
   - 除回环开发地址（`localhost`、`127.0.0.0/8`、`::1`、IPv4 映射回环）外必须使用 `https://`。
@@ -50,7 +53,8 @@
 - 可添加多个发送密钥行，每行包含 `alias` 输入框、只写 `key` 密码输入框和删除按钮；已有密钥留空保存表示保持原值，填写则替换。
 - 保存时先校验所有别名和密钥，再通过路径操作原子提交：已有行修改 `keys/<index>/alias` 或 `keys/<index>/key`，删除行按倒序 `unset keys/<index>`，新增行追加到末尾。
 - 页面加载、保存成功或点击“刷新应用/路由”时，自动调用 `GET /api/dsh-notify-hub/context` 获取已保存密钥的应用、路由与密钥信息，并在每个已保存密钥行下显示所属应用和任务路由；路由禁用时标注“已禁用”，单个密钥失败时显示错误信息，不影响其他行。
-- 页面不会收到或回显任何已保存的完整发送密钥。
+- 页面不会收到或回显任何已保存的完整发送密钥或本地调用密钥。
+- 本地 HTTP 调用区域提供只写的 `localSecret` 密码输入框与 `allowRemote` 复选框；填写新值后保存才发送 `localSecret` 的 `set` path op，留空保存保持原值，点击“清除本地调用密钥”才通过 `unset` 删除。
 
 ## 模型工具
 
@@ -188,19 +192,41 @@
   - 配置错误（baseUrl/keys 非法或未配置）：返回 `400 { error: { code, message } }`；意外内部错误返回 `500`；非 GET 返回 `405`。
 - 响应中不包含完整发送密钥、密钥摘要或渠道配置；上游错误消息会先按对应密钥做脱敏替换并截断；每个密钥单独应用超时、重试和取消策略。
 
+## 本地 HTTP 发送路由
+
+仅在宿主存在 `webServer` 服务时注册：
+
+- `POST /api/dsh-notify-hub/send`
+- 鉴权：使用独立的 `localSecret`（不是 DSH Web 登录态，也不是 notify-hub 发送密钥），请求需携带 `x-notify-hub-secret: <localSecret>` 或 `Authorization: Bearer <localSecret>`；比较使用常量时间。`localSecret` 未配置、长度不在 16-4096 或含控制字符时返回 `503 local_route_not_configured`。
+- 来源限制：默认 `allowRemote: false`，仅允许回环来源；其他来源返回 `403 forbidden`。启用 `allowRemote: true` 后仍必须通过 `localSecret` 鉴权。反向代理会把外部请求变成回环来源，因此不要把“回环来源”当作鉴权替代。
+- 请求体：JSON，最大 1 MiB；超过返回 `413 payload_too_large`，非法 JSON 返回 `400 invalid_json`。字段与 `notify_hub_send` 相同：
+  - `title`、`content`、`severity` 必填，规则同工具；
+  - `alias` 可选，规则同工具：只配置一个发送密钥时可省略，多密钥未指定返回 `400 NOTIFY_HUB_ALIAS_REQUIRED`，未知别名返回 `400 NOTIFY_HUB_ALIAS_NOT_FOUND`；
+  - `metadata`、`idempotencyKey` 可选；省略 `idempotencyKey` 时生成 `dsh-<uuid>` 并在结果中返回；
+  - 不接受 `channels`；出现时返回 `400 INVALID_ARGS`。
+- 成功：返回 `201`，响应体为与 `notify_hub_send` 相同的规范结果（`id`、`status`、`severity`、`deliveries`、`counts`、可选 `routeId`/`routeName`、`idempotencyKey`）。HTTP `201` 只表示通知已创建，仍须检查 `status` 和 `deliveries`。
+- 失败：除上述输入/配置/来源错误外，上游错误映射为：
+  - `NOTIFY_HUB_BAD_REQUEST` → `400`，`NOTIFY_HUB_CONFLICT` → `409`，`NOTIFY_HUB_RATE_LIMITED` → `429`，`NOTIFY_HUB_TIMEOUT` → `504`，`NOTIFY_HUB_NOT_CONFIGURED` → `503`；
+  - `NOTIFY_HUB_UNAUTHORIZED`、`NOTIFY_HUB_FORBIDDEN`、`NOTIFY_HUB_NOT_FOUND`、`NOTIFY_HUB_UNAVAILABLE`、`NOTIFY_HUB_NETWORK`、`NOTIFY_HUB_REDIRECT_BLOCKED`、`NOTIFY_HUB_INVALID_RESPONSE` → `502`；
+  - 非 POST 方法返回 `405 method_not_allowed`（`Allow: POST`）；非预期内部错误返回 `500 NOTIFY_HUB_INTERNAL`。
+- 所有错误消息都会按全部已配置发送密钥和 `localSecret` 做脱敏，不返回完整密钥或请求头。
+
 ## 安全边界
 
-- `keys[].key` 声明为 `.role('secret')`，整个 `keys` 数组声明为 `.volatile()`：DSH Settings 在把配置发给浏览器前递归移除所有密钥值；页面只显示空白密码框，已有密钥留空保存表示保持原值，只有显式删除该别名才会删除密钥；保存使用 path op 保留客户端未收到的旧密钥。
-- 插件不记录、不回显任何完整发送密钥；密钥只出现在发往 notify-hub 的 `X-API-Key` 请求头中。
-- 所有上游错误消息、网络错误消息、响应字段（ID、应用名、路由名、密钥提示、渠道名、类型、错误、原因等）以及错误的 `cause` 链和堆栈都会在返回前按所有已配置密钥做替换脱敏并截断；上游错误消息最长保留 500 字符。
+- `keys[].key`、`localSecret` 声明为 `.role('secret')`，整个 `keys` 数组及 `localSecret`、`allowRemote` 等配置字段声明为 `.volatile()`：DSH Settings 在把配置发给浏览器前递归移除所有密钥值；页面只显示空白密码框，已有密钥留空保存表示保持原值，只有显式删除该别名或清除本地调用密钥才会删除；保存使用 path op 保留客户端未收到的旧密钥。
+- 插件不记录、不回显任何完整发送密钥或本地调用密钥；notify-hub 发送密钥只出现在发往 notify-hub 的 `X-API-Key` 请求头中，`localSecret` 只用于本地路由请求鉴权，不会转发给上游。
+- 所有上游错误消息、网络错误消息、响应字段（ID、应用名、路由名、密钥提示、渠道名、类型、错误、原因等）以及错误的 `cause` 链和堆栈都会在返回前按所有已配置密钥和 `localSecret` 做替换脱敏并截断；上游错误消息最长保留 500 字符。
+- 本地 HTTP 发送路由默认只接受回环来源，使用常量时间比较校验独立 `localSecret`；它产生发送副作用，不能仅依赖“请求来自本机”作为鉴权。若 DSH WebServer 通过反向代理暴露，必须保持 `localSecret` 为强随机值并限制代理访问。
 - 只允许 HTTPS 目标（回环开发地址例外）；拒绝带凭据/查询/片段的 URL；禁止重定向，避免密钥泄露到其他主机。
-- 工具输出不包含请求头或原始配置；发送密钥不会出现在工具结果、错误文本或 Web 上下文响应中。
+- 工具输出不包含请求头或原始配置；发送密钥、`localSecret` 不会出现在工具结果、错误文本、本地发送路由响应或 Web 上下文响应中。
 - 上下文路由返回的 `key.hint` 等字段来自 notify-hub 的脱敏上下文，不包含完整密钥。
 
 ## 限制与注意事项
 
 - 只支持 notify-hub 发送密钥（`X-API-Key`），不支持管理员会话、Cookie 或管理员密钥。
+- 本地 HTTP 发送路由依赖运行中的 DSH Host/WebServer；DSH 停止时接口不可用。每次请求都会读取最新 volatile 配置。
 - 最多配置 50 个发送密钥；别名去除首尾空白后 1-64 个 Unicode 字符且不能重复；密钥去除首尾空白后最长 4096 字符。
+- 本地 HTTP 发送路由请求体上限固定为 1 MiB；本地调用密钥长度 16-4096 字符且不能含控制字符。
 - 不支持旧单 `sendKey` 配置：升级到本版本后需要重新在 Plugins 页添加 `keys` 别名和密钥；不会自动迁移旧字段。
 - 每条通知的正文不会自动截断；超长内容由插件或 notify-hub 拒绝。对 `im_push_bridge` 渠道，notify-hub 还会按 `title + 换行 + content` 的 UTF-16 长度检查 4000 字符上限，超出时只有该渠道投递失败。
 - 幂等键作用域由 notify-hub 按「任务路由」隔离；同一幂等键重放返回首次结果，不会重新投递失败或跳过的渠道。
@@ -216,4 +242,4 @@ npm install
 npm test
 ```
 
-覆盖：URL 规范化与 HTTPS 策略、多密钥配置解析/别名选择/重复校验、volatile 配置解析、输入校验、请求头与 `channels` 禁止、201 成功/部分失败/跳过结果解析、`/send/context` 上下文解析与脱敏、工具错误码映射、多密钥错误脱敏、重试与 `Retry-After`、禁止重定向、超时/网络错误重试、取消信号、工具注册与输出结构校验，以及配置页上下文自动查询路由。
+覆盖：URL 规范化与 HTTPS 策略、多密钥配置解析/别名选择/重复校验、volatile 配置解析、输入校验、请求头与 `channels` 禁止、201 成功/部分失败/跳过结果解析、`/send/context` 上下文解析与脱敏、工具错误码映射、多密钥错误脱敏、重试与 `Retry-After`、禁止重定向、超时/网络错误重试、取消信号、工具注册与输出结构校验、可选上下文路由与本地 HTTP 发送路由（鉴权、来源限制、请求体校验、别名选择、成功/错误映射、脱敏、volatile 配置），以及配置页上下文自动查询、多密钥编辑和本地调用密钥保存行为。

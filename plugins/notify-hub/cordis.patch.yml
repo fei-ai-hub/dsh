@@ -4,5 +4,7 @@
       config:
         baseUrl: ''
         keys: []
+        localSecret: ''
+        allowRemote: false
         timeoutSeconds: 25
         maxRetries: 2

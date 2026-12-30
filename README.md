@@ -7,7 +7,7 @@ DSH（DeepSeek Harness）插件与原生部署资料仓库。项目级 AI 协作
 | 路径 | 说明 |
 | --- | --- |
 | `plugins/im-push-bridge/` | DSH 插件 `@fei-ai-hub/dsh-im-push-bridge`：把文本推送到已接入 DSH-IM 的聊天，提供 `/api/dsh-im-push/send` 与 `/api/dsh-im-push/chats` |
-| `plugins/notify-hub/` | DSH 插件 `@fei-ai-hub/dsh-notify-hub`：提供 `notify_hub_send`、`notify_hub_channels` 模型工具（支持 `alias`）、多发送密钥配置页与自动回显应用/路由 |
+| `plugins/notify-hub/` | DSH 插件 `@fei-ai-hub/dsh-notify-hub`：提供 `notify_hub_send`、`notify_hub_channels` 模型工具（支持 `alias`）、多发送密钥配置页与自动回显应用/路由、可选本地 HTTP 发送路由 `POST /api/dsh-notify-hub/send` |
 | `dsh-native-deploy/` | 原生 DSH（systemd + Caddy，非 Docker）部署手册、代理 helper、systemd/Caddy/DNS 示例 |
 | `scripts/` | 插件版本校验/更新、发布 PR 校验、release notes、npm 包检查与 release CI 门禁脚本 |
 
@@ -34,7 +34,7 @@ cd plugins/notify-hub && npm ci && npm test
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
-`im-push-bridge` 强依赖 `@xmanrui/dsh-im` 提供的 `dshIm` 服务；`notify-hub` 只使用 notify-hub 发送密钥（`X-API-Key`），不接触管理员密钥或渠道配置。配置项与安全边界见各插件文档。
+`im-push-bridge` 强依赖 `@xmanrui/dsh-im` 提供的 `dshIm` 服务；`notify-hub` 只使用 notify-hub 发送密钥（`X-API-Key`），不接触管理员密钥或渠道配置；其可选本地 HTTP 发送路由使用独立的本地调用密钥鉴权并默认仅允许回环来源。配置项与安全边界见各插件文档。
 
 ## CI
 

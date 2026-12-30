@@ -189,6 +189,23 @@ function routeRequest(method = 'GET') {
   return { method, headers: {}, socket: { remoteAddress: '127.0.0.1' } }
 }
 
+function localSendRequest(method = 'POST', body, { headers = {}, remoteAddress = '127.0.0.1' } = {}) {
+  const text = body === undefined ? '' : (typeof body === 'string' ? body : JSON.stringify(body))
+  const buffer = Buffer.from(text)
+  return {
+    method,
+    headers: {
+      'content-type': 'application/json',
+      'content-length': String(buffer.length),
+      ...headers,
+    },
+    socket: { remoteAddress },
+    async *[Symbol.asyncIterator]() {
+      if (buffer.length > 0) yield buffer
+    },
+  }
+}
+
 function routeResponse() {
   return {
     destroyed: false,
@@ -1094,7 +1111,7 @@ function routeResponse() {
   assert.equal(typeof Config, 'function')
 
   const fields = Config.dict
-  assert.deepEqual(Object.keys(fields).sort(), ['baseUrl', 'keys', 'maxRetries', 'timeoutSeconds'])
+  assert.deepEqual(Object.keys(fields).sort(), ['allowRemote', 'baseUrl', 'keys', 'localSecret', 'maxRetries', 'timeoutSeconds'])
   for (const [key, field] of Object.entries(fields)) {
     assert.equal(field.meta.volatile, true, `${key} must be volatile`)
   }
@@ -1103,6 +1120,9 @@ function routeResponse() {
   assert.equal(fields.keys.type, 'array')
   assert.equal(fields.keys.inner.dict.key.meta.role, 'secret')
   assert.equal(fields.keys.inner.dict.alias.meta.role, undefined)
+  assert.equal(fields.localSecret.meta.default, '')
+  assert.equal(fields.localSecret.meta.role, 'secret')
+  assert.equal(fields.allowRemote.meta.default, false)
   assert.equal(fields.timeoutSeconds.meta.default, 25)
   assert.equal(fields.timeoutSeconds.meta.min, 5)
   assert.equal(fields.timeoutSeconds.meta.max, 300)
@@ -1115,6 +1135,8 @@ function routeResponse() {
   const parsed = Config({})
   assert.equal(parsed.baseUrl.get(), '')
   assert.deepEqual(parsed.keys.get(), [])
+  assert.equal(parsed.localSecret.get(), '')
+  assert.equal(parsed.allowRemote.get(), false)
   assert.equal(parsed.timeoutSeconds.get(), 25)
   assert.equal(parsed.maxRetries.get(), 2)
 
@@ -1130,6 +1152,12 @@ function routeResponse() {
   assert.equal(route.path, '/api/dsh-notify-hub/context')
   assert.equal(route.auth, 'required')
   assert.equal(typeof route.handler, 'function')
+  assert.equal(withWeb.routes.has('/api/dsh-notify-hub/send'), true)
+  const sendRoute = withWeb.routes.get('/api/dsh-notify-hub/send')
+  assert.equal(sendRoute.kind, 'exact')
+  assert.equal(sendRoute.path, '/api/dsh-notify-hub/send')
+  assert.equal(typeof sendRoute.auth, 'function')
+  assert.equal(typeof sendRoute.handler, 'function')
 
   const sendTool = withWeb.tools.get('notify_hub_send')
   const channelsTool = withWeb.tools.get('notify_hub_channels')
@@ -1734,6 +1762,297 @@ function routeResponse() {
 }
 
 // ---------------------------------------------------------------------------
+// Host: optional local HTTP send route
+// ---------------------------------------------------------------------------
+{
+  const LOCAL_SECRET = 'local-route-secret-0123456789'
+  const baseConfig = {
+    baseUrl: BASE_URL,
+    keys: [
+      { alias: 'primary', key: SECRET },
+      { alias: 'secondary', key: SECRET2 },
+    ],
+    localSecret: LOCAL_SECRET,
+    allowRemote: false,
+    timeoutSeconds: 30,
+    maxRetries: 0,
+  }
+
+  // Route registration and independent secret auth.
+  {
+    const { routes } = mountPlugin(baseConfig, { withWebServer: true })
+    const route = routes.get('/api/dsh-notify-hub/send')
+    assert.ok(route)
+    assert.equal(route.auth({ headers: { 'x-notify-hub-secret': LOCAL_SECRET } }), 'anonymous')
+    assert.equal(route.auth({ headers: { authorization: `Bearer ${LOCAL_SECRET}` } }), 'anonymous')
+    assert.equal(route.auth({ headers: { 'x-notify-hub-secret': 'wrong-secret-0123456789' } }), 'deny')
+    assert.equal(route.auth({ headers: { authorization: `Bearer ${SECRET}` } }), 'deny')
+    assert.equal(route.auth({ headers: {} }), 'deny')
+  }
+
+  // Missing or too-short local secret leaves the route unconfigured.
+  {
+    for (const localSecret of ['', 'short-secret']) {
+      const { routes } = mountPlugin({ ...baseConfig, localSecret }, { withWebServer: true })
+      const route = routes.get('/api/dsh-notify-hub/send')
+      assert.equal(route.auth({ headers: {} }), 'anonymous')
+      const res = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        title: 't',
+        content: 'c',
+        severity: 'info',
+      }), res)
+      assert.equal(res.status, 503)
+      assert.equal(res.body.error.code, 'local_route_not_configured')
+    }
+  }
+
+  // Method, remote-origin, input validation, alias selection, and successful send.
+  {
+    const { routes } = mountPlugin(baseConfig, { withWebServer: true })
+    const route = routes.get('/api/dsh-notify-hub/send')
+
+    const wrongMethod = routeResponse()
+    await route.handler(localSendRequest('GET'), wrongMethod)
+    assert.equal(wrongMethod.status, 405)
+    assert.equal(wrongMethod.headers.allow, 'POST')
+    assert.equal(wrongMethod.headers['cache-control'], 'no-store')
+    assert.equal(wrongMethod.body.error.code, 'method_not_allowed')
+
+    const remote = routeResponse()
+    await route.handler(localSendRequest('POST', {
+      title: 't',
+      content: 'c',
+      severity: 'info',
+    }, { remoteAddress: '192.0.2.10' }), remote)
+    assert.equal(remote.status, 403)
+    assert.equal(remote.body.error.code, 'forbidden')
+
+    const invalidJson = routeResponse()
+    await route.handler(localSendRequest('POST', 'not-json'), invalidJson)
+    assert.equal(invalidJson.status, 400)
+    assert.equal(invalidJson.body.error.code, 'invalid_json')
+
+    const tooLarge = routeResponse()
+    await route.handler(localSendRequest('POST', {
+      title: 't',
+      content: 'c',
+      severity: 'info',
+    }, { headers: { 'content-length': String(1024 * 1024 + 1) } }), tooLarge)
+    assert.equal(tooLarge.status, 413)
+    assert.equal(tooLarge.body.error.code, 'payload_too_large')
+
+    let unexpectedFetchCalls = 0
+    await withGlobalFetch(async () => {
+      unexpectedFetchCalls += 1
+      return jsonResponse(201, sendResult())
+    }, async () => {
+      const missingTitle = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        alias: 'primary',
+        content: 'c',
+        severity: 'info',
+      }), missingTitle)
+      assert.equal(missingTitle.status, 400)
+      assert.equal(missingTitle.body.error.code, 'INVALID_ARGS')
+      assert.ok(missingTitle.body.error.violations.some(item => item.includes('title')))
+
+      const channels = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        alias: 'primary',
+        title: 't',
+        content: 'c',
+        severity: 'info',
+        channels: ['ops-mail'],
+      }), channels)
+      assert.equal(channels.status, 400)
+      assert.equal(channels.body.error.code, 'INVALID_ARGS')
+      assert.ok(channels.body.error.violations.some(item => item.includes('channels')))
+
+      const missingAlias = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        title: 't',
+        content: 'c',
+        severity: 'info',
+      }), missingAlias)
+      assert.equal(missingAlias.status, 400)
+      assert.equal(missingAlias.body.error.code, 'NOTIFY_HUB_ALIAS_REQUIRED')
+
+      const unknownAlias = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        alias: 'missing',
+        title: 't',
+        content: 'c',
+        severity: 'info',
+      }), unknownAlias)
+      assert.equal(unknownAlias.status, 400)
+      assert.equal(unknownAlias.body.error.code, 'NOTIFY_HUB_ALIAS_NOT_FOUND')
+
+      const badAlias = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        alias: 42,
+        title: 't',
+        content: 'c',
+        severity: 'info',
+      }), badAlias)
+      assert.equal(badAlias.status, 400)
+      assert.equal(badAlias.body.error.code, 'NOTIFY_HUB_CONFIG')
+    })
+    assert.equal(unexpectedFetchCalls, 0)
+
+    const calls = []
+    await withGlobalFetch(async (url, init) => {
+      calls.push({ url, init, body: JSON.parse(init.body) })
+      return jsonResponse(201, sendResult())
+    }, async () => {
+      const res = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        alias: ' secondary ',
+        title: '  payment failed  ',
+        content: 'order 123 failed',
+        severity: 'warning',
+        metadata: { service: 'payment' },
+        idempotencyKey: '  local-1  ',
+      }), res)
+      assert.equal(res.status, 201)
+      assert.equal(res.headers['cache-control'], 'no-store')
+      assert.equal(res.headers['content-type'], 'application/json; charset=utf-8')
+      assert.equal(res.body.id, 'notif-001')
+      assert.equal(res.body.status, 'partial')
+      assert.equal(res.body.severity, 'warning')
+      assert.equal(res.body.idempotencyKey, 'local-1')
+      assert.deepEqual(res.body.counts, { success: 1, failed: 1, skipped: 1, pending: 0 })
+      assert.equal(res.raw.includes(SECRET), false)
+      assert.equal(res.raw.includes(SECRET2), false)
+      assert.equal(res.raw.includes(LOCAL_SECRET), false)
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].url, `${BASE_URL}/notifications`)
+      assert.equal(calls[0].init.method, 'POST')
+      assert.equal(calls[0].init.redirect, 'manual')
+      assert.equal(calls[0].init.headers['X-API-Key'], SECRET2)
+      assert.equal(calls[0].init.headers['Idempotency-Key'], 'local-1')
+      assert.deepEqual(calls[0].body, {
+        title: 'payment failed',
+        content: 'order 123 failed',
+        severity: 'warning',
+        metadata: { service: 'payment' },
+      })
+      assert.equal('channels' in calls[0].body, false)
+    })
+
+    // Omitted idempotency key is generated for this HTTP call and reused in the request.
+    const autoCalls = []
+    await withGlobalFetch(async (url, init) => {
+      autoCalls.push({ url, init })
+      return jsonResponse(201, {
+        id: 'notif-local-auto',
+        status: 'success',
+        severity: 'info',
+        deliveries: [],
+      })
+    }, async () => {
+      const res = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        alias: 'primary',
+        title: 't',
+        content: 'c',
+        severity: 'info',
+      }), res)
+      assert.equal(res.status, 201)
+      assert.match(res.body.idempotencyKey, /^dsh-[0-9a-f-]{36}$/)
+      assert.equal(autoCalls.length, 1)
+      assert.equal(autoCalls[0].init.headers['Idempotency-Key'], res.body.idempotencyKey)
+      assert.equal(res.raw.includes(LOCAL_SECRET), false)
+    })
+
+    // Upstream errors are mapped and redacted against every configured key and the local secret.
+    await withGlobalFetch(async () => jsonResponse(401, {
+      error: { code: 'unauthorized', message: `bad ${SECRET2} and ${LOCAL_SECRET} and ${SECRET}` },
+    }), async () => {
+      const res = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        alias: 'secondary',
+        title: 't',
+        content: 'c',
+        severity: 'info',
+      }), res)
+      assert.equal(res.status, 502)
+      assert.equal(res.body.error.code, 'NOTIFY_HUB_UNAUTHORIZED')
+      assert.match(res.body.error.message, /\*\*\*/)
+      assert.equal(res.raw.includes(SECRET), false)
+      assert.equal(res.raw.includes(SECRET2), false)
+      assert.equal(res.raw.includes(LOCAL_SECRET), false)
+    })
+
+    await withGlobalFetch(async () => jsonResponse(409, {
+      error: { code: 'conflict', message: 'idempotency key conflict' },
+    }), async () => {
+      const res = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        alias: 'primary',
+        title: 't',
+        content: 'c',
+        severity: 'info',
+        idempotencyKey: 'same-key',
+      }), res)
+      assert.equal(res.status, 409)
+      assert.equal(res.body.error.code, 'NOTIFY_HUB_CONFLICT')
+    })
+  }
+
+  // allowRemote and volatile local config are read on every request/auth check.
+  {
+    let localSecret = ''
+    let allowRemote = false
+    const { routes } = mountPlugin({
+      ...baseConfig,
+      localSecret: { get: () => localSecret },
+      allowRemote: { get: () => allowRemote },
+    }, { withWebServer: true })
+    const route = routes.get('/api/dsh-notify-hub/send')
+    assert.equal(route.auth({ headers: { 'x-notify-hub-secret': LOCAL_SECRET } }), 'anonymous')
+    const unconfigured = routeResponse()
+    await route.handler(localSendRequest('POST', {
+      title: 't',
+      content: 'c',
+      severity: 'info',
+    }), unconfigured)
+    assert.equal(unconfigured.status, 503)
+    assert.equal(unconfigured.body.error.code, 'local_route_not_configured')
+
+    localSecret = LOCAL_SECRET
+    assert.equal(route.auth({ headers: { 'x-notify-hub-secret': 'wrong' } }), 'deny')
+    assert.equal(route.auth({ headers: { 'x-notify-hub-secret': LOCAL_SECRET } }), 'anonymous')
+
+    const blocked = routeResponse()
+    await route.handler(localSendRequest('POST', {
+      title: 't',
+      content: 'c',
+      severity: 'info',
+    }, { remoteAddress: '192.0.2.10' }), blocked)
+    assert.equal(blocked.status, 403)
+
+    allowRemote = true
+    await withGlobalFetch(async () => jsonResponse(201, {
+      id: 'notif-remote',
+      status: 'success',
+      severity: 'info',
+      deliveries: [],
+    }), async () => {
+      const allowed = routeResponse()
+      await route.handler(localSendRequest('POST', {
+        alias: 'primary',
+        title: 't',
+        content: 'c',
+        severity: 'info',
+      }, { remoteAddress: '192.0.2.10' }), allowed)
+      assert.equal(allowed.status, 201)
+      assert.equal(allowed.body.id, 'notif-remote')
+    })
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Browser client and package metadata
 // ---------------------------------------------------------------------------
 {
@@ -1840,7 +2159,7 @@ function routeResponse() {
   const en = dictionaries.find(item => item.lang === 'en').dict
   const zh = dictionaries.find(item => item.lang === 'zh').dict
   boundEn = en
-  for (const key of ['summary', 'baseUrl', 'keys', 'keyAlias', 'keySecret', 'keySecretHint', 'addKey', 'removeKey', 'save', 'refresh', 'urlEndpoint', 'applicationLabel', 'routeLabel']) {
+  for (const key of ['summary', 'baseUrl', 'keys', 'keyAlias', 'keySecret', 'keySecretHint', 'addKey', 'removeKey', 'save', 'refresh', 'urlEndpoint', 'applicationLabel', 'routeLabel', 'localRoute', 'localSecret', 'localSecretHint', 'localSecretClear', 'allowRemote']) {
     assert.equal(typeof en[key], 'string', `en.${key}`)
     assert.equal(typeof zh[key], 'string', `zh.${key}`)
   }
@@ -1876,6 +2195,7 @@ function routeResponse() {
         value: {
           baseUrl: 'https://notify.example.com',
           keys: [{ alias: 'primary' }, { alias: 'secondary' }],
+          allowRemote: true,
           timeoutSeconds: 25,
           maxRetries: 2,
         },
@@ -1897,11 +2217,19 @@ function routeResponse() {
   }
   const nodes = collect(page)
   const passwords = nodes.filter(node => node.type === 'input' && node.props.type === 'password')
-  assert.equal(passwords.length, 2)
+  assert.equal(passwords.length, 3)
   for (const password of passwords) {
     assert.equal(password.props.value, '')
     assert.equal(password.props.autoComplete, 'new-password')
   }
+  const localSecretInput = nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-local-secret')
+  assert.ok(localSecretInput)
+  assert.equal(localSecretInput.props.type, 'password')
+  assert.equal(localSecretInput.props.value, '')
+  const allowRemoteInput = nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-allow-remote')
+  assert.ok(allowRemoteInput)
+  assert.equal(allowRemoteInput.props.type, 'checkbox')
+  assert.equal(allowRemoteInput.props.checked, true)
   assert.equal(JSON.stringify(page).includes(SECRET), false)
   const aliasInputs = nodes.filter(node => node.type === 'input' && String(node.props.id).startsWith('dsh-notify-hub-key-alias-'))
   assert.equal(aliasInputs.length, 2)
@@ -1914,10 +2242,13 @@ function routeResponse() {
   assert.ok(buttons.some(button => button.props.children === en.save))
   assert.ok(buttons.some(button => button.props.children === en.addKey))
   assert.ok(buttons.some(button => button.props.children === en.refresh))
+  assert.ok(buttons.some(button => button.props.children === en.localSecretClear))
   assert.equal(buttons.filter(button => button.props.children === en.removeKey).length, 2)
   assert.ok(source.includes('/api/dsh-notify-hub/context'))
   assert.ok(source.includes('contextLine'))
   assert.ok(source.includes('loadContexts'))
+  assert.ok(source.includes('localSecret'))
+  assert.ok(source.includes('allowRemote'))
 }
 
 {
@@ -2054,6 +2385,7 @@ function routeResponse() {
       value: {
         baseUrl: 'https://notify.example.com',
         keys: [{ alias: 'primary' }, { alias: 'secondary' }],
+        allowRemote: false,
         timeoutSeconds: 25,
         maxRetries: 2,
       },
@@ -2112,6 +2444,11 @@ function routeResponse() {
     nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-key-secret-2')
       .props.onChange({ target: { value: 'new-key-2' } })
     nodes = collect(renderTree())
+    nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-local-secret')
+      .props.onChange({ target: { value: 'local-route-secret-0123456789' } })
+    nodes.find(node => node.type === 'input' && node.props.id === 'dsh-notify-hub-allow-remote')
+      .props.onChange({ target: { checked: true } })
+    nodes = collect(renderTree())
     nodes.find(node => node.type === 'button' && node.props.children === boundEn.save)
       .props.onClick()
     await settle(() => mutateCalls.length > 0)
@@ -2125,6 +2462,23 @@ function routeResponse() {
     assert.equal(ops.some(op => op.op === 'set' && op.path.join('/') === 'keys/0/key'), false)
     assert.ok(ops.some(op => op.op === 'set' && op.path.join('/') === 'keys/1/key' && op.value === 'new-key-value'))
     assert.ok(ops.some(op => op.op === 'set' && op.path.join('/') === 'keys/2' && op.value.alias === 'new-alias' && op.value.key === 'new-key-2'))
+    assert.ok(ops.some(op => op.op === 'set' && op.path.join('/') === 'localSecret' && op.value === 'local-route-secret-0123456789'))
+    assert.ok(ops.some(op => op.op === 'set' && op.path.join('/') === 'allowRemote' && op.value === true))
+
+    // After save, the local secret input is cleared; saving other changes must not overwrite the stored secret.
+    await settle(node => collect(node).some(item => item.type === 'input' && item.props.id === 'dsh-notify-hub-local-secret' && item.props.value === ''))
+    nodes = collect(renderTree())
+    const removeButtons = nodes.filter(node => node.type === 'button' && node.props.children === boundEn.removeKey)
+    removeButtons.at(-1).props.onClick()
+    await settle(node => collect(node).filter(item => item.type === 'button' && item.props.children === boundEn.removeKey).length === 2)
+    nodes = collect(renderTree())
+    nodes.find(node => node.type === 'button' && node.props.children === boundEn.save)
+      .props.onClick()
+    await settle(() => mutateCalls.length > 1)
+    assert.equal(mutateCalls.length, 2)
+    const secondOps = mutateCalls[1].ops
+    assert.equal(secondOps.some(op => op.path?.join('/') === 'localSecret'), false)
+    assert.ok(secondOps.some(op => op.op === 'set' && op.path.join('/') === 'allowRemote' && op.value === true))
   })
 }
 
