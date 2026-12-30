@@ -1,12 +1,31 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { HarnessError } from '@deepseek-ai/dsh-error'
+import { ToolArgsError, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { apply, inject } from '../index.js'
 
-assert.deepEqual(inject, ['webServer', 'dshIm'], 'the routes need the web server and the dshIm delivery service')
+assert.deepEqual(inject, ['tools', 'webServer', 'dshIm'], 'the tool needs tools and the routes need the web server and the dshIm delivery service')
 
 const SECRET = 'test-secret-0123456789'
 const originalFetch = globalThis.fetch
+
+async function rejectionOf(promise) {
+  let rejected = false
+  let error
+  try {
+    await promise
+  } catch (caught) {
+    rejected = true
+    error = caught
+  }
+  assert.equal(rejected, true, 'expected the operation to reject')
+  return error
+}
+
+function execContext(signal = new AbortController().signal) {
+  return { signal }
+}
 
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
@@ -26,11 +45,19 @@ async function withGlobalFetch(impl, fn) {
 
 function contextWith(services) {
   const routes = new Map()
+  const tools = new Map()
   const ctx = {
     get: name => services[name],
     effect: fn => {
       const dispose = fn()
       return () => dispose()
+    },
+    tools: {
+      register: tool => {
+        assert.equal(tools.has(tool.name), false, `duplicate tool ${tool.name}`)
+        tools.set(tool.name, tool)
+        return () => tools.delete(tool.name)
+      },
     },
     webServer: {
       register: route => {
@@ -40,7 +67,7 @@ function contextWith(services) {
       },
     },
   }
-  return { ctx, routes }
+  return { ctx, routes, tools }
 }
 
 function harness(config = { secret: SECRET }, dshImOverrides = {}) {
@@ -59,9 +86,9 @@ function harness(config = { secret: SECRET }, dshImOverrides = {}) {
     },
     ...dshImOverrides,
   }
-  const { ctx, routes } = contextWith({ dshIm })
+  const { ctx, routes, tools } = contextWith({ dshIm })
   apply(ctx, config)
-  return { routes, sent, dshIm }
+  return { routes, sent, dshIm, tools }
 }
 
 function request(method, body, headers = {}) {
@@ -356,7 +383,242 @@ function response() {
   assert.equal(wrongMethod.status, 405)
 }
 
-// 16. Plugins UI groups all connected channels by category and keeps aliases editable
+// 16. model tool: registration, schema, alias/target resolution, validation, and errors
+{
+  const twoTargets = async () => [
+    { targetId: 'p2p:a', name: 'A', kind: 'user', route: {} },
+    { targetId: 'p2p:b', name: 'B', kind: 'user', route: {} },
+  ]
+
+  // Tool registration, schema, and call presentation.
+  {
+    const { tools } = harness({
+      secret: '',
+      aliases: [{ name: 'wechat-pf', bot: 'wx_test', target: 'p2p:test' }],
+    })
+    const tool = tools.get('im_push_bridge_send')
+    assert.ok(tool)
+    assert.equal(tool.name, 'im_push_bridge_send')
+    assert.equal(tool.host, 'independent')
+    assert.equal(tool.parameters.required.includes('text'), true)
+    assert.equal(tool.parameters.properties.text.type, 'string')
+    assert.equal(tool.parameters.properties.alias.type, 'string')
+    assert.equal(tool.parameters.properties.target.type, 'string')
+    assert.equal(tool.parameters.properties.bot.type, 'string')
+    assert.equal(tool.output.schema.additionalProperties, false)
+    assert.deepEqual(tool.output.schema.properties.status.enum, ['confirmed'])
+    assert.equal(tool.output.schema.properties.sent.type, 'boolean')
+
+    const callView = tool.presentCall({ text: 'hello world', alias: ' wechat-pf ' })
+    assert.equal(callView.card, 'generic')
+    assert.equal(callView.kind, 'other')
+    assert.match(callView.title, /wechat-pf/)
+    assert.match(callView.title, /hello world/)
+    assert.deepEqual(callView.rawInput, { alias: 'wechat-pf' })
+    assert.equal(tool.presentCall({ text: 'hi' }).title, 'Send IM message: hi')
+    assert.deepEqual(tool.presentCall({ text: 'hi' }).rawInput, {})
+  }
+
+  // Sending by alias works without the HTTP secret and returns the canonical result.
+  {
+    const { tools, sent } = harness({
+      secret: '',
+      aliases: [
+        { name: 'primary', bot: 'wx_test', target: 'p2p:test' },
+        { name: 'secondary', bot: 'wx_test', target: 'p2p:other' },
+      ],
+    }, {
+      listTargets: async () => [
+        { targetId: 'p2p:test', name: 'Test', kind: 'user', route: {} },
+        { targetId: 'p2p:other', name: 'Other', kind: 'user', route: {} },
+      ],
+    })
+    const tool = tools.get('im_push_bridge_send')
+    let fetchCalls = 0
+    await withGlobalFetch(async () => {
+      fetchCalls += 1
+      throw new Error('unexpected fetch')
+    }, async () => {
+      const value = await tool.execute({ text: '  hello  ', alias: ' primary ' }, execContext())
+      assert.deepEqual(validateJsonSchemaValue(tool.output.schema, value), [])
+      assert.deepEqual(value, {
+        status: 'confirmed',
+        sent: true,
+        botId: 'wx_test',
+        targetId: 'p2p:test',
+      })
+      assert.equal(fetchCalls, 0)
+      const rendered = tool.output.render({}, value)
+      assert.equal(rendered.length, 1)
+      assert.equal(rendered[0].type, 'text')
+      assert.match(rendered[0].text, /confirmed/)
+      assert.match(rendered[0].text, /wx_test\/p2p:test/)
+    })
+    assert.deepEqual(sent.at(-1), { botId: 'wx_test', targetId: 'p2p:test', text: '  hello  ' })
+  }
+
+  // Target resolution, alias errors, unique target fallback, and sent=false.
+  {
+    const { tools, sent } = harness({
+      secret: '',
+      aliases: [{ name: 'primary', bot: 'wx_test', target: 'p2p:a' }],
+    }, { listTargets: twoTargets })
+    const tool = tools.get('im_push_bridge_send')
+
+    const ambiguous = await rejectionOf(tool.execute({ text: 'hi' }, execContext()))
+    assert.ok(ambiguous instanceof HarnessError)
+    assert.equal(ambiguous.name, 'ImPushBridgeError')
+    assert.equal(ambiguous.code, 'IM_PUSH_BRIDGE_CHAT_AMBIGUOUS')
+    assert.match(ambiguous.message, /p2p:a/)
+    assert.match(ambiguous.message, /p2p:b/)
+
+    const byTarget = await tool.execute({ text: 'hi', target: 'p2p:b' }, execContext())
+    assert.equal(byTarget.targetId, 'p2p:b')
+    assert.equal(byTarget.botId, 'wx_test')
+
+    const qualified = await tool.execute({ text: 'hi', target: 'wx_test/p2p:a' }, execContext())
+    assert.equal(qualified.targetId, 'p2p:a')
+
+    const unresolved = await rejectionOf(tool.execute({ text: 'hi', target: 'p2p:missing' }, execContext()))
+    assert.equal(unresolved.code, 'IM_PUSH_BRIDGE_CHAT_UNRESOLVED')
+    assert.match(unresolved.message, /p2p:a/)
+    assert.match(unresolved.message, /p2p:b/)
+
+    const unknownAlias = await rejectionOf(tool.execute({ text: 'hi', alias: 'nope' }, execContext()))
+    assert.equal(unknownAlias.code, 'IM_PUSH_BRIDGE_ALIAS_NOT_FOUND')
+    assert.match(unknownAlias.message, /primary/)
+
+    const unique = harness({ secret: '' })
+    const uniqueValue = await unique.tools.get('im_push_bridge_send').execute({ text: 'hi' }, execContext())
+    assert.equal(uniqueValue.targetId, 'p2p:test')
+    assert.equal(unique.sent.at(-1).text, 'hi')
+
+    const notSent = harness({
+      secret: '',
+      aliases: [{ name: 'primary', bot: 'wx_test', target: 'p2p:test' }],
+    }, { send: async () => ({ sent: false }) })
+    const notSentTool = notSent.tools.get('im_push_bridge_send')
+    const notSentValue = await notSentTool.execute({ text: 'hi', alias: 'primary' }, execContext())
+    assert.deepEqual(notSentValue, {
+      status: 'confirmed',
+      sent: false,
+      botId: 'wx_test',
+      targetId: 'p2p:test',
+    })
+    assert.match(notSentTool.output.render({}, notSentValue)[0].text, /not confirmed/)
+    assert.equal(sent.at(-1).text, 'hi')
+  }
+
+  // Invalid arguments reject before touching the delivery service.
+  {
+    let listCalls = 0
+    let sendCalls = 0
+    const { tools } = harness({
+      secret: '',
+      aliases: [{ name: 'primary', bot: 'wx_test', target: 'p2p:test' }],
+    }, {
+      listBots: async () => {
+        listCalls += 1
+        return [{ botId: 'wx_test', channel: 'weixin' }]
+      },
+      listTargets: async () => {
+        listCalls += 1
+        return [{ targetId: 'p2p:test', name: 'Test', kind: 'user', route: {} }]
+      },
+      send: async () => {
+        sendCalls += 1
+        return { sent: true }
+      },
+    })
+    const tool = tools.get('im_push_bridge_send')
+    for (const args of [
+      null,
+      {},
+      { text: '' },
+      { text: '   ' },
+      { text: 'x'.repeat(4001) },
+      { text: 42 },
+      { text: 'hi', alias: 42 },
+      { text: 'hi', bot: null },
+      { text: 'hi', target: 42 },
+    ]) {
+      const error = await rejectionOf(tool.execute(args, execContext()))
+      assert.ok(error instanceof ToolArgsError, `args ${JSON.stringify(args)}`)
+      assert.equal(error.code, 'INVALID_ARGS')
+    }
+    assert.equal(listCalls, 0)
+    assert.equal(sendCalls, 0)
+  }
+
+  // Delivery error codes map to stable HarnessError codes.
+  {
+    const cases = [
+      ['unknown-target', 'IM_PUSH_BRIDGE_UNKNOWN_TARGET'],
+      ['unknown-bot', 'IM_PUSH_BRIDGE_UNKNOWN_BOT'],
+      ['bot-not-connected', 'IM_PUSH_BRIDGE_BOT_NOT_CONNECTED'],
+      ['delivery-failed', 'IM_PUSH_BRIDGE_DELIVERY_FAILED'],
+      ['something-else', 'IM_PUSH_BRIDGE_DELIVERY_FAILED'],
+    ]
+    for (const [deliveryCode, expectedCode] of cases) {
+      const { tools } = harness({
+        secret: '',
+        aliases: [{ name: 'primary', bot: 'wx_test', target: 'p2p:test' }],
+      }, {
+        send: async () => {
+          throw Object.assign(new Error('delivery failed'), { code: deliveryCode })
+        },
+      })
+      const error = await rejectionOf(
+        tools.get('im_push_bridge_send').execute({ text: 'hi', alias: 'primary' }, execContext()),
+      )
+      assert.ok(error instanceof HarnessError)
+      assert.equal(error.name, 'ImPushBridgeError')
+      assert.equal(error.code, expectedCode)
+      assert.equal(error.deliveryCode, deliveryCode)
+      assert.ok(error.cause instanceof Error)
+      assert.equal(error.message, 'delivery failed')
+    }
+
+    const abortError = Object.assign(new Error('aborted'), { name: 'AbortError' })
+    const aborted = harness({
+      secret: '',
+      aliases: [{ name: 'primary', bot: 'wx_test', target: 'p2p:test' }],
+    }, { send: async () => { throw abortError } })
+    const propagated = await rejectionOf(
+      aborted.tools.get('im_push_bridge_send').execute({ text: 'hi', alias: 'primary' }, execContext()),
+    )
+    assert.equal(propagated, abortError)
+  }
+
+  // Missing dshIm and volatile aliases are handled at execution time.
+  {
+    const { ctx, tools: missingHostTools } = contextWith({})
+    apply(ctx, {
+      secret: '',
+      aliases: [{ name: 'primary', bot: 'wx_test', target: 'p2p:test' }],
+    })
+    const unavailable = await rejectionOf(
+      missingHostTools.get('im_push_bridge_send').execute({ text: 'hi', alias: 'primary' }, execContext()),
+    )
+    assert.ok(unavailable instanceof HarnessError)
+    assert.equal(unavailable.code, 'IM_PUSH_BRIDGE_IM_UNAVAILABLE')
+
+    let aliases = []
+    const { tools } = harness({
+      secret: '',
+      aliases: { get: () => aliases },
+    }, { listTargets: twoTargets })
+    const liveTool = tools.get('im_push_bridge_send')
+    const ambiguous = await rejectionOf(liveTool.execute({ text: 'hi' }, execContext()))
+    assert.equal(ambiguous.code, 'IM_PUSH_BRIDGE_CHAT_AMBIGUOUS')
+
+    aliases = [{ name: 'second', bot: 'wx_test', target: 'p2p:b' }]
+    const liveValue = await liveTool.execute({ text: 'hi', alias: 'second' }, execContext())
+    assert.equal(liveValue.targetId, 'p2p:b')
+  }
+}
+
+// 17. Plugins UI groups all connected channels by category and keeps aliases editable
 {
   const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   let loaded

@@ -6,7 +6,7 @@ DSH（DeepSeek Harness）插件与原生部署资料仓库。项目级 AI 协作
 
 | 路径 | 说明 |
 | --- | --- |
-| `plugins/im-push-bridge/` | DSH 插件 `@fei-ai-hub/dsh-im-push-bridge`：把文本推送到已接入 DSH-IM 的聊天，提供 `/api/dsh-im-push/send` 与 `/api/dsh-im-push/chats`，配置页按渠道分类回显所有已接入机器人和目标并保留别名编辑 |
+| `plugins/im-push-bridge/` | DSH 插件 `@fei-ai-hub/dsh-im-push-bridge`：把文本推送到已接入 DSH-IM 的聊天，提供 `/api/dsh-im-push/send`、`/api/dsh-im-push/chats`、模型工具 `im_push_bridge_send`，配置页按渠道分类回显所有已接入机器人和目标并保留别名编辑 |
 | `plugins/notify-hub/` | DSH 插件 `@fei-ai-hub/dsh-notify-hub`：提供 `notify_hub_send`、`notify_hub_channels` 模型工具（支持 `alias`）、多发送密钥配置页与自动回显应用/路由、可选本地 HTTP 发送路由 `POST /api/dsh-notify-hub/send` |
 | `dsh-native-deploy/` | 原生 DSH（systemd + Caddy，非 Docker）部署手册、代理 helper、systemd/Caddy/DNS 示例 |
 | `scripts/` | 插件版本校验/更新、发布 PR 校验、release notes、npm 包检查与 release CI 门禁脚本 |
