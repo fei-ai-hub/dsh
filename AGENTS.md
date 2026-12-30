@@ -14,7 +14,7 @@
 - 本项目是 DSH（DeepSeek Harness）插件集合与原生部署资料仓库，不是独立 HTTP 服务，当前没有 `Dockerfile`、`compose.yaml` 或 GHCR 镜像。
 - 目录：
   - `plugins/im-push-bridge/`：DSH 插件 `@fei-ai-hub/dsh-im-push-bridge`，在 DSH WebServer 注册 `/api/dsh-im-push/send`、`/api/dsh-im-push/chats`、`/api/dsh-im-push/test`（Plugins 页“测试发送”按钮），依赖 `@xmanrui/dsh-im` 提供的 `dshIm` 投递服务；文档见 `plugins/im-push-bridge/README.md`、`docs/DETAIL.md`。
-  - `plugins/notify-hub/`：DSH 插件 `@fei-ai-hub/dsh-notify-hub`，适配 notify-hub v0.15.0+ `GET /api/v1/send/context`，提供 `notify_hub_send`、`notify_hub_channels` 模型工具（支持 `alias` 选择密钥）、多发送密钥及其别名的 Plugins 配置页、保存后自动回显应用/路由，以及可选上下文路由 `GET /api/dsh-notify-hub/context`；文档见 `plugins/notify-hub/README.md`、`docs/DETAIL.md`。
+  - `plugins/notify-hub/`：DSH 插件 `@fei-ai-hub/dsh-notify-hub`，适配 notify-hub v0.15.0+ `GET /api/v1/send/context`，提供 `notify_hub_send`、`notify_hub_channels` 模型工具（支持 `alias` 选择密钥）、多发送密钥及其别名的 Plugins 配置页、保存后自动回显应用/路由、可选上下文路由 `GET /api/dsh-notify-hub/context`，以及基于独立 `localSecret` 且默认仅回环来源的可选本地 HTTP 发送路由 `POST /api/dsh-notify-hub/send`；文档见 `plugins/notify-hub/README.md`、`docs/DETAIL.md`。
   - `dsh-native-deploy/`：原生 DSH（非 Docker）部署操作手册、`native-helper/` 代理与自动登录 helper、systemd/Caddy 示例。
   - `scripts/`：插件版本与 npm 元数据校验、版本号更新、发布 PR 校验、release notes 生成、`npm pack` 内容检查与 release CI 门禁脚本。
 - 目标运行环境：`@deepseek-ai/dsh@0.3.0-rc.4`；已验证 Node `v26.15.1`、pnpm `12.30.1`。插件 Node 版本范围与 DSH 一致（`^24.22.3 || >=26.13.1`）；CI 固定使用 Node `26.15.1`。两个插件与 `dsh-native-deploy/native-helper/` 均提交 `package-lock.json`，升级依赖或 DSH 版本时需固定版本并同步文档。
@@ -34,9 +34,9 @@ python3 -m unittest discover -s scripts -p 'test_*.py'  # 发布脚本单元测�
 
 ## 安全约定
 
-- 插件配置中的 `secret`、`keys[].key` 为只写敏感字段（`role('secret')` / `.volatile()`），页面不得回显已保存值，日志、错误信息和测试输出不得包含真实密钥或密钥原文。
+- 插件配置中的 `secret`、`keys[].key`、`localSecret` 为只写敏感字段（`role('secret')` / `.volatile()`），页面不得回显已保存值，日志、错误信息和测试输出不得包含真实密钥或密钥原文。
 - `im-push-bridge` 默认仅接受回环来源（`allowRemote: false`），请求体上限默认 64 KiB，密钥至少 16 字符；鉴权使用常量时间比较；不要把密钥写入公开配置文件或仓库。
-- `notify-hub` 插件只使用发送密钥（支持多别名，密钥为 `keys[].key` 只写 `.role('secret')` 字段，整个 `keys` 数组 volatile），不接触管理员密钥或渠道配置；`notify_hub_send` 不暴露、不发送 `channels` 字段；旧单 `sendKey` 配置和旧 `/send/channels` 接口不再兼容。
+- `notify-hub` 插件只使用发送密钥（支持多别名，密钥为 `keys[].key` 只写 `.role('secret')` 字段，整个 `keys` 数组 volatile），不接触管理员密钥或渠道配置；`notify_hub_send` 不暴露、不发送 `channels` 字段；旧单 `sendKey` 配置和旧 `/send/channels` 接口不再兼容。本地 HTTP 发送路由 `POST /api/dsh-notify-hub/send` 使用独立的只写 `localSecret`（至少 16 字符）鉴权，默认 `allowRemote: false` 仅允许回环来源，请求体上限 1 MiB；不得复用 notify-hub 发送密钥作为本地调用密钥，也不得把本地调用密钥写入文档或仓库。
 - 文档与示例保持脱敏：只使用保留域名（`example.com` 等）、文档专用 IP（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）、`127.0.0.1`/`localhost` 或明确占位符；不得包含真实密钥、Token、密码、账号、真实域名/IP/主机名或生产数据。
 - 原生部署只监听 `127.0.0.1`；systemd unit 不保存 API Key 等敏感值；`DSH_HOME/.credentials.yaml`、状态日志和备份保持受限权限且不提交仓库。
 - npm 发布只使用 Trusted Publishing（GitHub Actions OIDC，`id-token: write`），不在仓库、workflow、日志或聊天中保存或输出 `NPM_TOKEN`、npm passkey/security key、TOTP 或 recovery code；不得在 workflow 中使用 `--otp` 或长期 npm token。

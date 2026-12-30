@@ -62,6 +62,15 @@ window.__ModuleLoader__.load({
       timeoutInvalid: 'Enter a whole number from 5 to 300.',
       retriesInvalid: 'Enter a whole number from 0 to 5.',
       validationFailed: 'Fix the highlighted fields before saving.',
+      localRoute: 'Local HTTP send route',
+      localRouteHint: 'Expose POST /api/dsh-notify-hub/send on the DSH WebServer for local scripts. Set a local secret to enable it; the secret is independent from notify-hub send keys.',
+      localSecret: 'Local route secret',
+      localSecretSavedPlaceholder: 'Leave blank to keep the saved secret',
+      localSecretHint: 'Write-only. Local callers send x-notify-hub-secret or Authorization: Bearer <secret>. Minimum 16 characters.',
+      localSecretClear: 'Clear local secret',
+      localSecretInvalid: 'Secret must be 16-4096 characters and must not contain control characters.',
+      allowRemote: 'Allow non-loopback callers',
+      allowRemoteHint: 'Disabled by default. Enable only when you understand network/proxy exposure; the local secret is still required.',
     }
 
     const zh = {
@@ -115,6 +124,15 @@ window.__ModuleLoader__.load({
       timeoutInvalid: '请输入 5 到 300 之间的整数。',
       retriesInvalid: '请输入 0 到 5 之间的整数。',
       validationFailed: '请先修正标注的字段再保存。',
+      localRoute: '本地 HTTP 调用',
+      localRouteHint: '在 DSH WebServer 上提供 POST /api/dsh-notify-hub/send，供本地脚本直接调用。设置本地调用密钥后启用；该密钥与 notify-hub 发送密钥相互独立。',
+      localSecret: '本地调用密钥',
+      localSecretSavedPlaceholder: '留空保留已保存的密钥',
+      localSecretHint: '只写字段。本地调用时通过 x-notify-hub-secret 或 Authorization: Bearer <secret> 传递，最少 16 个字符。',
+      localSecretClear: '清除本地调用密钥',
+      localSecretInvalid: '密钥长度需为 16-4096 个字符，且不能包含控制字符。',
+      allowRemote: '允许非回环来源调用',
+      allowRemoteHint: '默认关闭。仅在明确了解网络/反向代理暴露风险时启用；启用后仍必须提供本地调用密钥。',
     }
 
     const inputStyle = {
@@ -209,6 +227,8 @@ window.__ModuleLoader__.load({
 
       const [baseUrl, setBaseUrl] = React.useState(() => typeof value?.baseUrl === 'string' ? value.baseUrl : '')
       const [rows, setRows] = React.useState(() => savedRowsFrom(value))
+      const [localSecret, setLocalSecret] = React.useState('')
+      const [allowRemote, setAllowRemote] = React.useState(() => value?.allowRemote === true)
       const [timeoutSeconds, setTimeoutSeconds] = React.useState(() => typeof value?.timeoutSeconds === 'number' ? String(value.timeoutSeconds) : '25')
       const [maxRetries, setMaxRetries] = React.useState(() => typeof value?.maxRetries === 'number' ? String(value.maxRetries) : '2')
       const [busy, setBusy] = React.useState(false)
@@ -247,6 +267,8 @@ window.__ModuleLoader__.load({
         if (typeof value.baseUrl === 'string') setBaseUrl(value.baseUrl)
         if (typeof value.timeoutSeconds === 'number') setTimeoutSeconds(String(value.timeoutSeconds))
         if (typeof value.maxRetries === 'number') setMaxRetries(String(value.maxRetries))
+        setLocalSecret('')
+        setAllowRemote(value.allowRemote === true)
         setRows(savedRowsFrom(value))
         setAttempted(false)
       }, [revision])
@@ -267,6 +289,11 @@ window.__ModuleLoader__.load({
       const retryValue = Number(retriesText)
       const timeoutValid = /^\d+$/.test(timeoutText) && timeoutValue >= 5 && timeoutValue <= 300
       const retriesValid = /^\d+$/.test(retriesText) && retryValue >= 0 && retryValue <= 5
+      const localSecretText = localSecret.trim()
+      const localSecretError = localSecretText !== ''
+        && (localSecretText.length < 16 || localSecretText.length > MAX_SECRET_CHARS || CONTROL_CHARACTERS.test(localSecretText))
+        ? t('localSecretInvalid')
+        : null
       const urlError = baseUrlProblem(trimmedUrl, t)
       const readOnly = state.writable === false
       const disabled = busy || readOnly
@@ -292,7 +319,7 @@ window.__ModuleLoader__.load({
         return errors
       })
       const rowsInvalid = rowErrors.some(errors => Object.keys(errors).length > 0)
-      const invalid = urlError !== null || !timeoutValid || !retriesValid
+      const invalid = urlError !== null || !timeoutValid || !retriesValid || localSecretError !== null
 
       const run = async (ops, onOk, okText) => {
         setBusy(true)
@@ -322,7 +349,11 @@ window.__ModuleLoader__.load({
           { op: 'set', path: ['baseUrl'], value: trimmedUrl },
           { op: 'set', path: ['timeoutSeconds'], value: timeoutValue },
           { op: 'set', path: ['maxRetries'], value: retryValue },
+          { op: 'set', path: ['allowRemote'], value: allowRemote },
         ]
+        if (localSecretText !== '') {
+          ops.push({ op: 'set', path: ['localSecret'], value: localSecretText })
+        }
         const remainingSaved = rows.filter(row => row.saved)
         const remainingIndices = new Set(remainingSaved.map(row => row.originalIndex))
         const removed = savedEntries
@@ -355,6 +386,7 @@ window.__ModuleLoader__.load({
           ops,
           () => {
             setAttempted(false)
+            setLocalSecret('')
             setRows(list => list.map(row => ({ ...row, key: '' })))
             loadContexts()
           },
@@ -499,6 +531,53 @@ window.__ModuleLoader__.load({
               ),
           h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
             button({ disabled, onClick: addRow, children: t('addKey') }),
+          ),
+        ),
+
+        h('div', { style: { height: 1, background: 'var(--dsw-alias-border-l2, rgba(128,128,128,0.25))' } }),
+
+        h('div', { style: sectionStyle },
+          h('div', { style: sectionTitleStyle }, t('localRoute')),
+          h('p', { style: { margin: 0, ...hintStyle } }, t('localRouteHint')),
+          h('div', { style: { display: 'grid', gap: 4, maxWidth: 640 } },
+            h('label', { style: labelStyle, htmlFor: 'dsh-notify-hub-local-secret' }, t('localSecret')),
+            h('input', {
+              id: 'dsh-notify-hub-local-secret',
+              type: 'password',
+              value: localSecret,
+              placeholder: t('localSecretSavedPlaceholder'),
+              disabled,
+              autoComplete: 'new-password',
+              spellCheck: false,
+              onChange: event => setLocalSecret(event.target.value),
+              style: inputStyle,
+            }),
+            localSecretError === null ? null : h('span', { role: 'alert', style: errorStyle }, localSecretError),
+            h('span', { style: hintStyle }, t('localSecretHint')),
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+              button({
+                disabled,
+                onClick: () => run(
+                  [{ op: 'unset', path: ['localSecret'] }],
+                  () => setLocalSecret(''),
+                  t('saved'),
+                ),
+                children: t('localSecretClear'),
+              }),
+            ),
+          ),
+          h('div', { style: { display: 'grid', gap: 4, maxWidth: 640 } },
+            h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 } },
+              h('input', {
+                id: 'dsh-notify-hub-allow-remote',
+                type: 'checkbox',
+                checked: allowRemote,
+                disabled,
+                onChange: event => setAllowRemote(event.target.checked),
+              }),
+              t('allowRemote'),
+            ),
+            h('span', { style: hintStyle }, t('allowRemoteHint')),
           ),
         ),
 

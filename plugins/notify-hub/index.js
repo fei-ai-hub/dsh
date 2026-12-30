@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import {
@@ -29,6 +29,8 @@ try {
       alias: z.string().default(''),
       key: z.string().default('').role('secret'),
     })).default([]).volatile(),
+    localSecret: z.string().default('').role('secret').volatile(),
+    allowRemote: z.boolean().default(false).volatile(),
     timeoutSeconds: z.number()
       .step(1)
       .min(TIMEOUT_SECONDS.min)
@@ -51,8 +53,13 @@ export const name = 'notify-hub'
 export const inject = ['tools']
 
 const ROUTE_PATH = '/api/dsh-notify-hub/context'
+const LOCAL_SEND_ROUTE_PATH = '/api/dsh-notify-hub/send'
 const GENERATED_IDEMPOTENCY_PREFIX = 'dsh-'
 const ALIAS_PARAMETER_DESCRIPTION = 'Optional configured send key alias. Required when multiple send keys are configured; may be omitted when only one key is configured.'
+const LOCAL_SECRET_MIN_CHARS = 16
+const LOCAL_SECRET_MAX_CHARS = 4096
+const LOCAL_MAX_BODY_BYTES = 1024 * 1024
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
 
 /** Expected notify-hub tool failure carrying a stable machine-routable code. */
 class NotifyHubError extends HarnessError {
@@ -327,6 +334,191 @@ function jsonResponse(response, status, value, headers = {}) {
   response.end(body)
 }
 
+function fieldValue(field, fallback) {
+  if (field === undefined || field === null) return fallback
+  if (typeof field === 'object' && typeof field.get === 'function') return field.get() ?? fallback
+  return field
+}
+
+function readLocalRouteConfig(config) {
+  const source = config !== null && typeof config === 'object' ? config : {}
+  const rawSecret = fieldValue(source.localSecret, '')
+  return {
+    secret: typeof rawSecret === 'string' ? rawSecret : '',
+    allowRemote: fieldValue(source.allowRemote, false) === true,
+  }
+}
+
+function usableLocalSecret(secret) {
+  if (typeof secret !== 'string') return ''
+  if (secret.length < LOCAL_SECRET_MIN_CHARS || secret.length > LOCAL_SECRET_MAX_CHARS) return ''
+  if (CONTROL_CHARACTERS.test(secret)) return ''
+  return secret
+}
+
+function headerValue(headers, name) {
+  if (!headers) return undefined
+  if (typeof headers.get === 'function') return headers.get(name) ?? undefined
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === name) return Array.isArray(value) ? value[0] : value
+  }
+  return undefined
+}
+
+function bearer(headers) {
+  const value = headerValue(headers, 'authorization')
+  if (typeof value !== 'string') return undefined
+  const match = /^Bearer\s+(.+)$/i.exec(value.trim())
+  return match?.[1]
+}
+
+function safeEqual(provided, expected) {
+  if (typeof provided !== 'string' || provided === '' || typeof expected !== 'string' || expected === '') return false
+  const a = Buffer.from(provided)
+  const b = Buffer.from(expected)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+function isLoopbackAddress(address) {
+  if (typeof address !== 'string') return false
+  if (address === '::1') return true
+  const ipv4 = address.startsWith('::ffff:') ? address.slice(7) : address
+  return /^127(?:\.\d{1,3}){3}$/.test(ipv4)
+}
+
+function remoteAllowed(request, settings) {
+  if (settings.allowRemote) return true
+  return isLoopbackAddress(request.socket?.remoteAddress)
+}
+
+class RequestError extends Error {
+  constructor(status, code) {
+    super(code)
+    this.status = status
+    this.code = code
+  }
+}
+
+async function readLocalJson(request, limit) {
+  const declared = Number(headerValue(request.headers, 'content-length'))
+  if (Number.isFinite(declared) && declared > limit) throw new RequestError(413, 'payload_too_large')
+
+  const chunks = []
+  let length = 0
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    length += buffer.length
+    if (length > limit) throw new RequestError(413, 'payload_too_large')
+    chunks.push(buffer)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks, length).toString('utf8'))
+  } catch {
+    throw new RequestError(400, 'invalid_json')
+  }
+}
+
+const LOCAL_SEND_STATUS = Object.freeze({
+  INVALID_ARGS: 400,
+  NOTIFY_HUB_CONFIG: 400,
+  NOTIFY_HUB_ALIAS_REQUIRED: 400,
+  NOTIFY_HUB_ALIAS_NOT_FOUND: 400,
+  NOTIFY_HUB_BAD_REQUEST: 400,
+  NOTIFY_HUB_CONFLICT: 409,
+  NOTIFY_HUB_RATE_LIMITED: 429,
+  NOTIFY_HUB_TIMEOUT: 504,
+  NOTIFY_HUB_NOT_CONFIGURED: 503,
+  NOTIFY_HUB_UNAUTHORIZED: 502,
+  NOTIFY_HUB_FORBIDDEN: 502,
+  NOTIFY_HUB_NOT_FOUND: 502,
+  NOTIFY_HUB_UNAVAILABLE: 502,
+  NOTIFY_HUB_NETWORK: 502,
+  NOTIFY_HUB_REDIRECT_BLOCKED: 502,
+  NOTIFY_HUB_INVALID_RESPONSE: 502,
+})
+
+function authorizeLocalSend(request, readConfig) {
+  const secret = usableLocalSecret(readLocalRouteConfig(readConfig()).secret)
+  if (!secret) return 'anonymous'
+  const provided = headerValue(request.headers, 'x-notify-hub-secret') ?? bearer(request.headers)
+  return safeEqual(provided, secret) ? 'anonymous' : 'deny'
+}
+
+async function handleLocalSendRequest(request, response, readConfig) {
+  const settings = readLocalRouteConfig(readConfig())
+  if (!remoteAllowed(request, settings)) {
+    jsonResponse(response, 403, { error: { code: 'forbidden', message: 'Remote callers are disabled.' } })
+    return
+  }
+  const localSecret = usableLocalSecret(settings.secret)
+  if (!localSecret) {
+    jsonResponse(response, 503, {
+      error: {
+        code: 'local_route_not_configured',
+        message: `Set localSecret (${LOCAL_SECRET_MIN_CHARS}-${LOCAL_SECRET_MAX_CHARS} characters) in the notify-hub plugin configuration first.`,
+      },
+    })
+    return
+  }
+  if (request.method !== 'POST') {
+    jsonResponse(response, 405, {
+      error: { code: 'method_not_allowed', message: 'Use POST.' },
+    }, { allow: 'POST' })
+    return
+  }
+
+  let payload
+  try {
+    payload = await readLocalJson(request, LOCAL_MAX_BODY_BYTES)
+  } catch (error) {
+    if (error instanceof RequestError) {
+      jsonResponse(response, error.status, {
+        error: { code: error.code, message: error.code === 'payload_too_large' ? `Request body exceeds ${LOCAL_MAX_BODY_BYTES} bytes.` : 'Request body must be valid JSON.' },
+      })
+      return
+    }
+    jsonResponse(response, 500, {
+      error: { code: 'NOTIFY_HUB_INTERNAL', message: 'Unexpected notify-hub error.' },
+    })
+    return
+  }
+
+  const rawConfig = readConfig()
+  const secrets = [...readConfiguredSendKeys(rawConfig), localSecret]
+  try {
+    const body = payload !== null && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}
+    const resolved = resolveClientConfig(rawConfig, body.alias)
+    const prepared = prepareSendInput({
+      ...body,
+      idempotencyKey: body.idempotencyKey === undefined
+        ? `${GENERATED_IDEMPOTENCY_PREFIX}${randomUUID()}`
+        : body.idempotencyKey,
+    })
+    const result = await sendNotification(resolved, prepared)
+    jsonResponse(response, 201, result)
+  } catch (error) {
+    if (error instanceof NotifyHubInputError) {
+      jsonResponse(response, 400, {
+        error: {
+          code: 'INVALID_ARGS',
+          message: redactSecret(error.message, secrets),
+          violations: error.violations.map(item => redactSecret(item, secrets)),
+        },
+      })
+      return
+    }
+    if (error instanceof NotifyHubClientError) {
+      jsonResponse(response, LOCAL_SEND_STATUS[error.code] ?? 500, {
+        error: { code: error.code, message: redactSecret(error.message, secrets) },
+      })
+      return
+    }
+    jsonResponse(response, 500, {
+      error: { code: 'NOTIFY_HUB_INTERNAL', message: 'Unexpected notify-hub error.' },
+    })
+  }
+}
+
 async function handleContextRequest(request, response, readConfig) {
   if (request.method !== 'GET') {
     jsonResponse(response, 405, {
@@ -387,7 +579,7 @@ export function apply(ctx, config = {}) {
   ctx.tools.register(createSendTool(readConfig))
   ctx.tools.register(createChannelsTool(readConfig))
 
-  // The Web context route is optional so the tools also work in non-Web hosts.
+  // Web routes are optional so the tools also work in non-Web hosts.
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
@@ -395,5 +587,11 @@ export function apply(ctx, config = {}) {
       auth: 'required',
       handler: (request, response) => handleContextRequest(request, response, readConfig),
     }), 'notify-hub: context route')
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: LOCAL_SEND_ROUTE_PATH,
+      auth: request => authorizeLocalSend(request, readConfig),
+      handler: (request, response) => handleLocalSendRequest(request, response, readConfig),
+    }), 'notify-hub: local send route')
   })
 }
