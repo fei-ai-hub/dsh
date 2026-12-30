@@ -1,6 +1,6 @@
 # IM 推送桥（IM push bridge）
 
-在 DSH 现有的 WebServer 上注册本地 HTTP 路由，让其他进程把文本推到已接入 DSH-IM 的聊天（例如微信机器人 wechat-pf）。
+在 DSH 现有的 WebServer 上注册本地 HTTP 路由，让其他进程把文本推到已接入 DSH-IM 的聊天（支持微信、飞书、钉钉、企业微信、企业微信应用、QQ、Slack、Telegram、Discord、WhatsApp、iMessage、邮箱、Matrix、AI Office 等渠道）。
 
 ## 依赖
 
@@ -10,12 +10,12 @@
 
 ## 配置
 
-在 Plugins 页（IM 推送桥 → `im-push-bridge` 行 → 配置）里配置 `secret` 和 `aliases`；表单由本包的客户端半侧提供。**发送时优先用 `alias` 指定目标**（不需要记 botId/targetId）。每行别名旁有“测试发送”按钮，会发送一条默认测试消息，用于验证目标可达。
+在 Plugins 页（IM 推送桥 → `im-push-bridge` 行 → 配置）里配置 `secret` 和 `aliases`；表单由本包的客户端半侧提供。配置页会读取 `/chats`，把所有已接入 DSH-IM 的机器人和投递目标**按渠道分类**显示（按微信、飞书、钉钉、企业微信、企业微信应用、QQ、Slack、Telegram、Discord、WhatsApp、iMessage、邮箱、Matrix、AI Office 的固定顺序排列，未知渠道排在最后并按名称排序）；暂无投递目标的机器人也会显示并提示先在 DSH-IM 机器人设置中保存目标，读取失败的机器人会显示错误信息。每个目标保留可编辑的别名输入框，已有别名会自动回显，修改后点击“保存别名”；“刷新目标”会重新读取最新已接入列表。**发送时优先用 `alias` 指定目标**（不需要记 botId/targetId）。每行别名旁有“测试发送”按钮，会发送一条默认测试消息，用于验证目标可达。
 
 | 配置项 | 位置 | 说明 |
 |---|---|---|
 | `secret` | Plugins 页表单 | 调用密钥，至少 16 个字符；为空时接口返回 `503 not-configured` |
-| `aliases` | Plugins 页表单 | 别名列表（name/bot/target），自动从可用 target 生成行，别名可编辑；**发送时推荐用 `alias`** |
+| `aliases` | Plugins 页表单 | 别名列表（name/bot/target），自动从所有渠道的已接入 target 生成行，按渠道分类展示，别名可编辑并保留已有配置；**发送时推荐用 `alias`** |
 | `path` | 配置文件 | 路由前缀，默认 `/api/dsh-im-push` |
 | `allowRemote` | 配置文件 | 是否允许非回环来源，默认 `false` |
 | `maxBodyBytes` | 配置文件 | 请求体上限，默认 64 KiB |
@@ -52,7 +52,7 @@ curl -X POST http://127.0.0.1:3179/api/dsh-im-push/send \
 
 ### `GET /api/dsh-im-push/chats`
 
-列出当前的 target 候选、机器人和已配置别名，用于确定 `alias` / `target` / `bot` 的值。返回 `bots`、`aliases`、`targets`（含 `botId`、`targetId`、`kind`、`route`）和每个 bot 的读取失败信息 `failures`。
+列出当前所有渠道的 target 候选、机器人和已配置别名，用于配置页分类回显以及确定 `alias` / `target` / `bot` 的值。返回 `bots`（含 `botId`、`channel`）、`aliases`、`targets`（含 `botId`、`channel`、`targetId`、`name`、`kind`、`route`）和每个 bot 的读取失败信息 `failures`（含 `botId`、`channel`、`code`、`message`）。
 
 ### `POST /api/dsh-im-push/test`
 

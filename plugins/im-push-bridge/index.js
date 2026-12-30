@@ -127,7 +127,12 @@ async function dshImTargets(host) {
       const list = await host.listTargets(bot.botId)
       for (const target of list ?? []) targets.push({ botId: bot.botId, channel: bot.channel, ...target })
     } catch (error) {
-      failures.push({ botId: bot.botId, code: error?.code ?? 'list-failed', message: String(error?.message ?? error) })
+      failures.push({
+        botId: bot.botId,
+        channel: bot.channel,
+        code: error?.code ?? 'list-failed',
+        message: String(error?.message ?? error),
+      })
     }
   }
   return { bots: bots ?? [], targets, failures }
