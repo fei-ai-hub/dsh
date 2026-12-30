@@ -1,6 +1,6 @@
 # IM 推送桥（im-push-bridge）
 
-当前版本：`v0.3.0`。
+当前版本：`v0.4.0`。
 
 把其他进程的消息和模型调用推进已接入 DSH-IM 的聊天（支持微信、飞书、钉钉、企业微信、QQ、Slack、Telegram、Discord、WhatsApp、iMessage、邮箱、Matrix、AI Office 等渠道）的本地 HTTP 桥与模型工具。
 
