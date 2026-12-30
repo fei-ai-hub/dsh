@@ -13,7 +13,7 @@
 - 仓库：`fei-ai-hub/dsh`，默认分支 `main`（public 仓库）。
 - 本项目是 DSH（DeepSeek Harness）插件集合与原生部署资料仓库，不是独立 HTTP 服务，当前没有 `Dockerfile`、`compose.yaml` 或 GHCR 镜像。
 - 目录：
-  - `plugins/im-push-bridge/`：DSH 插件 `@fei-ai-hub/dsh-im-push-bridge`，在 DSH WebServer 注册 `/api/dsh-im-push/send`、`/api/dsh-im-push/chats`、`/api/dsh-im-push/test`（Plugins 页“测试发送”按钮）；配置页按渠道分类回显所有已接入机器人和目标并保留别名编辑，依赖 `@xmanrui/dsh-im` 提供的 `dshIm` 投递服务；文档见 `plugins/im-push-bridge/README.md`、`docs/DETAIL.md`。
+  - `plugins/im-push-bridge/`：DSH 插件 `@fei-ai-hub/dsh-im-push-bridge`，在 DSH WebServer 注册 `/api/dsh-im-push/send`、`/api/dsh-im-push/chats`、`/api/dsh-im-push/test`（Plugins 页“测试发送”按钮），并注册模型工具 `im_push_bridge_send`；配置页按渠道分类回显所有已接入机器人和目标并保留别名编辑，依赖 `@xmanrui/dsh-im` 提供的 `dshIm` 投递服务；文档见 `plugins/im-push-bridge/README.md`、`docs/DETAIL.md`。
   - `plugins/notify-hub/`：DSH 插件 `@fei-ai-hub/dsh-notify-hub`，适配 notify-hub v0.15.0+ `GET /api/v1/send/context`，提供 `notify_hub_send`、`notify_hub_channels` 模型工具（支持 `alias` 选择密钥）、多发送密钥及其别名的 Plugins 配置页、保存后自动回显应用/路由、可选上下文路由 `GET /api/dsh-notify-hub/context`，以及基于独立 `localSecret` 且默认仅回环来源的可选本地 HTTP 发送路由 `POST /api/dsh-notify-hub/send`；文档见 `plugins/notify-hub/README.md`、`docs/DETAIL.md`。
   - `dsh-native-deploy/`：原生 DSH（非 Docker）部署操作手册、`native-helper/` 代理与自动登录 helper、systemd/Caddy 示例。
   - `scripts/`：插件版本与 npm 元数据校验、版本号更新、发布 PR 校验、release notes 生成、`npm pack` 内容检查与 release CI 门禁脚本。

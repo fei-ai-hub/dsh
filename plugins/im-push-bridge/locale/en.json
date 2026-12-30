@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "IM push bridge",
-    "description": "Exposes a local HTTP endpoint that pushes text into connected DSH-IM chats. The Plugins page lists all connected bots and targets grouped by channel while keeping editable aliases. Requires the DSH IM plugin.",
+    "description": "Exposes a local HTTP endpoint and the im_push_bridge_send model tool that push text into connected DSH-IM chats. The Plugins page lists all connected bots and targets grouped by channel while keeping editable aliases. Requires the DSH IM plugin.",
     "detail": "docs/DETAIL.md"
   }
 }

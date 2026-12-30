@@ -1,4 +1,6 @@
 import { timingSafeEqual } from 'node:crypto'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 
 let Config
 try {
@@ -19,10 +21,22 @@ try {
 }
 export { Config }
 
-export const inject = ['webServer', 'dshIm']
+export const inject = ['tools', 'webServer', 'dshIm']
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const MAX_TEXT_CHARS = 4000
+const TOOL_NAME = 'im_push_bridge_send'
+const TOOL_DELIVERY_ERROR_CODES = Object.freeze({
+  'bad-request': 'IM_PUSH_BRIDGE_BAD_REQUEST',
+  'unknown-bot': 'IM_PUSH_BRIDGE_UNKNOWN_BOT',
+  'unknown-target': 'IM_PUSH_BRIDGE_UNKNOWN_TARGET',
+  'target-conflict': 'IM_PUSH_BRIDGE_TARGET_CONFLICT',
+  'invalid-target': 'IM_PUSH_BRIDGE_INVALID_TARGET',
+  'bot-not-connected': 'IM_PUSH_BRIDGE_BOT_NOT_CONNECTED',
+  'target-rejected': 'IM_PUSH_BRIDGE_TARGET_REJECTED',
+  'delivery-failed': 'IM_PUSH_BRIDGE_DELIVERY_FAILED',
+  cancelled: 'IM_PUSH_BRIDGE_CANCELLED',
+})
 
 const DEFAULTS = Object.freeze({
   path: '/api/dsh-im-push',
@@ -38,6 +52,37 @@ class RequestError extends Error {
     this.status = status
     this.code = code
   }
+}
+
+class ImPushBridgeError extends HarnessError {
+  constructor(code, message, options = {}) {
+    super(message, code, options.cause === undefined ? undefined : { cause: options.cause })
+    this.name = 'ImPushBridgeError'
+    this.deliveryCode = options.deliveryCode
+  }
+}
+
+function errorDetail(error) {
+  try {
+    return String(error?.message ?? error).slice(0, 500)
+  } catch {
+    return 'unknown error'
+  }
+}
+
+function safeToolCause(error) {
+  const cause = new Error(errorDetail(error))
+  if (error && typeof error === 'object') {
+    if (typeof error.name === 'string' && error.name !== '') cause.name = error.name
+    if (typeof error.code === 'string') cause.code = error.code
+  }
+  return cause
+}
+
+function candidateSuffix(candidates) {
+  return Array.isArray(candidates) && candidates.length > 0
+    ? ` Candidates: ${candidates.join(', ')}.`
+    : ''
 }
 
 function json(response, status, value, headers = {}) {
@@ -208,6 +253,167 @@ function fieldValue(field, fallback) {
   return field
 }
 
+function createSendTool(read, getHost) {
+  return defineTool({
+    name: TOOL_NAME,
+    host: 'independent',
+    description: 'Send a plain-text message to a connected IM chat through the configured DSH-IM push bridge. Resolve the destination from a configured alias, explicit bot/target, or omit both only when exactly one delivery target exists. The HTTP x-push-secret is not required for this model tool; it uses the configured dshIm service directly. A sent=true result means the platform accepted the request, not that the recipient read it.',
+    parameters: {
+      text: {
+        type: 'string',
+        required: true,
+        description: 'Plain-text message to send (1-4000 characters; must not be blank).',
+      },
+      alias: {
+        type: 'string',
+        description: 'Configured alias name from the Plugins page (recommended). Required to choose among multiple targets when bot/target are omitted; may be omitted when only one delivery target exists.',
+      },
+      target: {
+        type: 'string',
+        description: 'Optional targetId, or botId/targetId. Overrides the alias target when provided.',
+      },
+      bot: {
+        type: 'string',
+        description: 'Optional botId used to disambiguate or override the alias bot.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string', required: true, enum: ['confirmed'] },
+          sent: { type: 'boolean', required: true },
+          botId: { type: 'string', required: true },
+          targetId: { type: 'string', required: true },
+        },
+      },
+      render(_args, value) {
+        return [{
+          type: 'text',
+          text: `IM push ${value.sent ? 'confirmed' : 'not confirmed'} via ${value.botId}/${value.targetId} (status: ${value.status}).`,
+        }]
+      },
+    },
+    presentCall(args) {
+      const alias = typeof args?.alias === 'string' ? args.alias.trim() : ''
+      const preview = typeof args?.text === 'string'
+        ? args.text.trim().replace(/\s+/g, ' ').slice(0, 80)
+        : ''
+      return {
+        card: 'generic',
+        title: `Send IM message${alias === '' ? '' : ` via ${alias}`}${preview === '' ? '' : `: ${preview}`}`,
+        kind: 'other',
+        rawInput: {
+          ...(alias === '' ? {} : { alias }),
+          ...(typeof args?.bot === 'string' && args.bot.trim() !== '' ? { bot: args.bot.trim() } : {}),
+          ...(typeof args?.target === 'string' && args.target.trim() !== '' ? { target: args.target.trim() } : {}),
+        },
+      }
+    },
+    async execute(args, exec) {
+      const violations = []
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+        violations.push('arguments must be an object')
+      } else {
+        if (typeof args.text !== 'string' || args.text.trim() === '') {
+          violations.push('text must be a non-empty string')
+        } else if (args.text.length > MAX_TEXT_CHARS) {
+          violations.push(`text must be at most ${MAX_TEXT_CHARS} characters`)
+        }
+        for (const field of ['alias', 'bot', 'target']) {
+          if (args[field] !== undefined && typeof args[field] !== 'string') {
+            violations.push(`${field} must be a string`)
+          }
+        }
+      }
+      if (violations.length > 0) throw new ToolArgsError(violations)
+
+      try {
+        const settings = read()
+        const payload = {
+          alias: args.alias === undefined ? '' : args.alias,
+          bot: args.bot === undefined ? '' : args.bot,
+          target: args.target === undefined ? '' : args.target,
+        }
+
+        let wanted
+        try {
+          wanted = requestedTarget(payload, settings)
+        } catch (error) {
+          if (error?.code === 'alias-not-found') {
+            const configured = Array.isArray(error.candidates) && error.candidates.length > 0
+              ? ` Configured aliases: ${error.candidates.join(', ')}.`
+              : ' No aliases are configured in the Plugins page.'
+            throw new ImPushBridgeError(
+              'IM_PUSH_BRIDGE_ALIAS_NOT_FOUND',
+              `${errorDetail(error)}.${configured}`,
+              { cause: safeToolCause(error) },
+            )
+          }
+          throw error
+        }
+
+        const host = getHost()
+        if (!host) {
+          throw new ImPushBridgeError(
+            'IM_PUSH_BRIDGE_IM_UNAVAILABLE',
+            'The dshIm delivery service is not available.',
+          )
+        }
+
+        let target
+        try {
+          target = await resolveDshImTarget(host, wanted)
+        } catch (error) {
+          if (error?.code === 'chat-ambiguous') {
+            throw new ImPushBridgeError(
+              'IM_PUSH_BRIDGE_CHAT_AMBIGUOUS',
+              `Multiple delivery targets match; pass bot and target explicitly.${candidateSuffix(error.candidates)}`,
+              { cause: safeToolCause(error) },
+            )
+          }
+          if (error?.code === 'chat-unresolved') {
+            throw new ImPushBridgeError(
+              'IM_PUSH_BRIDGE_CHAT_UNRESOLVED',
+              `No delivery target matched the request.${candidateSuffix(error.candidates)}`,
+              { cause: safeToolCause(error) },
+            )
+          }
+          throw error
+        }
+
+        try {
+          const options = exec?.signal === undefined ? {} : { signal: exec.signal }
+          const result = await host.send(target.botId, target.targetId, args.text, options)
+          return {
+            status: 'confirmed',
+            sent: result?.sent === true,
+            botId: target.botId,
+            targetId: target.targetId,
+          }
+        } catch (error) {
+          if (error?.name === 'AbortError' || exec?.signal?.aborted) throw error
+          const deliveryCode = typeof error?.code === 'string' ? error.code : ''
+          const code = TOOL_DELIVERY_ERROR_CODES[deliveryCode] ?? 'IM_PUSH_BRIDGE_DELIVERY_FAILED'
+          throw new ImPushBridgeError(code, errorDetail(error), {
+            cause: safeToolCause(error),
+            deliveryCode: deliveryCode === '' ? undefined : deliveryCode,
+          })
+        }
+      } catch (error) {
+        if (error instanceof ToolArgsError || error instanceof ImPushBridgeError) throw error
+        if (error?.name === 'AbortError' || exec?.signal?.aborted) throw error
+        throw new ImPushBridgeError(
+          'IM_PUSH_BRIDGE_INTERNAL',
+          `IM push bridge tool failed: ${errorDetail(error)}`,
+          { cause: safeToolCause(error) },
+        )
+      }
+    },
+  })
+}
+
 export function apply(ctx, config = {}) {
   const read = () => ({
     path: fieldValue(config.path, DEFAULTS.path),
@@ -223,6 +429,7 @@ export function apply(ctx, config = {}) {
   }
 
   const base = initial.path.replace(/\/+$/, '')
+  ctx.tools.register(createSendTool(read, () => ctx.get('dshIm')))
   const usableSecret = settings => (typeof settings.secret === 'string' && settings.secret.length >= 16 ? settings.secret : '')
   const authorizeSend = (request) => {
     const secret = usableSecret(read())
