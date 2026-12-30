@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "IM 推送桥",
-    "description": "对外暴露本地 HTTP 接口，把文本推送到已接入的 DSH-IM 会话，依赖 DSH IM 插件。",
+    "description": "对外暴露本地 HTTP 接口，把文本推送到已接入 DSH-IM 的聊天；Plugins 配置页按渠道分类回显所有已接入的机器人、目标和别名编辑。依赖 DSH IM 插件。",
     "detail": "docs/DETAIL.md"
   }
 }

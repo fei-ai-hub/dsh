@@ -1,9 +1,28 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
 import { apply, inject } from '../index.js'
 
 assert.deepEqual(inject, ['webServer', 'dshIm'], 'the routes need the web server and the dshIm delivery service')
 
 const SECRET = 'test-secret-0123456789'
+const originalFetch = globalThis.fetch
+
+function jsonResponse(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+async function withGlobalFetch(impl, fn) {
+  globalThis.fetch = impl
+  try {
+    return await fn()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
 
 function contextWith(services) {
   const routes = new Map()
@@ -208,15 +227,38 @@ function response() {
   assert.equal(res.body.error.code, 'im-unavailable')
 }
 
-// 11. target discovery
+// 11. target discovery reports every channel, target, and per-bot failure
 {
-  const { routes } = harness()
+  const { routes } = harness({ secret: SECRET }, {
+    listBots: async () => [
+      { botId: 'wx_test', channel: 'weixin' },
+      { botId: 'fs_test', channel: 'feishu' },
+      { botId: 'mx_broken', channel: 'matrix' },
+    ],
+    listTargets: async botId => {
+      if (botId === 'wx_test') return [{ targetId: 'p2p:test', name: 'WeChat P2P', kind: 'user', route: {} }]
+      if (botId === 'fs_test') return [{ targetId: 'grp:test', name: 'Feishu Group', kind: 'group', route: {} }]
+      throw Object.assign(new Error('matrix offline'), { code: 'provider-unavailable' })
+    },
+  })
   const res = response()
   await routes.get('/api/dsh-im-push/chats').handler(request('GET'), res)
   assert.equal(res.status, 200)
-  assert.deepEqual(res.body.targets.map(target => target.targetId), ['p2p:test'])
-  assert.deepEqual(res.body.bots, [{ botId: 'wx_test', channel: 'weixin' }])
-  assert.deepEqual(res.body.failures, [])
+  assert.deepEqual(res.body.targets.map(target => ({ botId: target.botId, channel: target.channel, targetId: target.targetId })), [
+    { botId: 'wx_test', channel: 'weixin', targetId: 'p2p:test' },
+    { botId: 'fs_test', channel: 'feishu', targetId: 'grp:test' },
+  ])
+  assert.deepEqual(res.body.bots, [
+    { botId: 'wx_test', channel: 'weixin' },
+    { botId: 'fs_test', channel: 'feishu' },
+    { botId: 'mx_broken', channel: 'matrix' },
+  ])
+  assert.deepEqual(res.body.failures, [{
+    botId: 'mx_broken',
+    channel: 'matrix',
+    code: 'provider-unavailable',
+    message: 'matrix offline',
+  }])
 }
 
 // 12. volatile config references are read per request
@@ -312,6 +354,274 @@ function response() {
   const wrongMethod = response()
   await route.handler(request('GET'), wrongMethod)
   assert.equal(wrongMethod.status, 405)
+}
+
+// 16. Plugins UI groups all connected channels by category and keeps aliases editable
+{
+  const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  let loaded
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(definition) {
+          loaded = definition
+        },
+      },
+    },
+    fetch: (...args) => globalThis.fetch(...args),
+    setTimeout: () => 0,
+    URL,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  assert.equal(loaded.id, '@fei-ai-hub/dsh-im-push-bridge')
+
+  const stateSlots = []
+  const effectSlots = new Map()
+  let cursor = 0
+  let effectCursor = 0
+  let pendingEffects = []
+  let dirty = false
+  const ReactHarness = {
+    createElement(type, props, ...children) {
+      return { type, props: props ?? {}, children }
+    },
+    useState(initial) {
+      const index = cursor++
+      if (index >= stateSlots.length) {
+        stateSlots[index] = typeof initial === 'function' ? initial() : initial
+      }
+      const set = value => {
+        const previous = stateSlots[index]
+        const next = typeof value === 'function' ? value(previous) : value
+        if (!Object.is(previous, next)) {
+          stateSlots[index] = next
+          dirty = true
+        }
+      }
+      return [stateSlots[index], set]
+    },
+    useEffect(fn, deps) {
+      const index = effectCursor++
+      const previous = effectSlots.get(index)
+      const changed = !previous
+        || !deps
+        || deps.length !== previous.deps.length
+        || deps.some((dep, i) => !Object.is(dep, previous.deps[i]))
+      if (changed) {
+        effectSlots.set(index, { deps })
+        pendingEffects.push(fn)
+      }
+    },
+    useCallback(fn) {
+      return fn
+    },
+    useMemo(factory) {
+      return factory()
+    },
+  }
+  const plugin = loaded.factory(id => {
+    assert.equal(id, 'react')
+    return ReactHarness
+  })
+  assert.deepEqual([...plugin.inject], ['slots', 'locale'])
+
+  const dictionaries = []
+  let boundEn
+  let slotRegistration
+  const context = {
+    effect(fn) {
+      const dispose = fn()
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    locale: {
+      register(ns, lang, dict) {
+        dictionaries.push({ ns, lang, dict })
+        return () => {}
+      },
+      bind() {
+        return key => boundEn?.[key] ?? key
+      },
+    },
+    slots: {
+      inject(name, callback) {
+        assert.equal(name, 'plugins.row.config')
+        callback()
+        return () => {}
+      },
+      register(spec, render) {
+        slotRegistration = { spec, render }
+        return () => {}
+      },
+    },
+  }
+  plugin.apply(context)
+  const en = dictionaries.find(item => item.lang === 'en').dict
+  const zh = dictionaries.find(item => item.lang === 'zh').dict
+  boundEn = en
+  for (const key of [
+    'summary', 'hint', 'secret', 'aliases', 'aliasesHint', 'aliasName', 'aliasBot',
+    'aliasTarget', 'aliasTargetName', 'refresh', 'saveAliases', 'testSend', 'noTargets',
+    'noBotTargets', 'loadFailed', 'channelWeixin', 'channelFeishu', 'channelTelegram',
+    'channelDiscord', 'channelMatrix', 'channelOther', 'botCount', 'targetCount',
+  ]) {
+    assert.equal(typeof en[key], 'string', `en.${key}`)
+    assert.equal(typeof zh[key], 'string', `zh.${key}`)
+  }
+  assert.equal(slotRegistration.spec.name, 'plugins.row.config')
+  assert.equal(slotRegistration.spec.key, '@fei-ai-hub/dsh-im-push-bridge#im-push-bridge')
+  assert.equal(typeof slotRegistration.render, 'function')
+
+  const t = key => boundEn?.[key] ?? key
+  let currentProps
+  function renderTree() {
+    cursor = 0
+    effectCursor = 0
+    pendingEffects = []
+    let node = slotRegistration.render(currentProps)
+    while (node && typeof node.type === 'function') node = node.type(node.props)
+    const effects = pendingEffects
+    pendingEffects = []
+    for (const effect of effects) effect()
+    return node
+  }
+  function collect(node, found = []) {
+    if (node === null || node === undefined) return found
+    if (Array.isArray(node)) {
+      for (const child of node) collect(child, found)
+      return found
+    }
+    if (typeof node !== 'object') return found
+    found.push(node)
+    if (node.children !== undefined) collect(node.children, found)
+    return found
+  }
+  async function settle(predicate) {
+    let tree = renderTree()
+    for (let i = 0; i < 40; i++) {
+      if (dirty) {
+        dirty = false
+        tree = renderTree()
+      }
+      if (predicate(tree)) return tree
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    return tree
+  }
+
+  const mutateCalls = []
+  const fetchCalls = []
+  const chatPayload = {
+    bots: [
+      { botId: 'tg_ops', channel: 'telegram' },
+      { botId: 'wx_main', channel: 'weixin' },
+      { botId: 'dc_quiet', channel: 'discord' },
+      { botId: 'fs_alert', channel: 'feishu' },
+      { botId: 'mx_broken', channel: 'matrix' },
+      { botId: 'line_custom', channel: 'line' },
+    ],
+    aliases: [],
+    targets: [
+      { botId: 'tg_ops', channel: 'telegram', targetId: 'tg_ops', name: 'Telegram Ops', kind: 'chat', route: {} },
+      { botId: 'wx_main', channel: 'weixin', targetId: 'wx_pf', name: 'WeChat PF', kind: 'user', route: {} },
+      { botId: 'fs_alert', channel: 'feishu', targetId: 'fs_grp', name: 'Feishu Group', kind: 'group', route: {} },
+    ],
+    failures: [
+      { botId: 'mx_broken', channel: 'matrix', code: 'provider-unavailable', message: 'matrix offline' },
+    ],
+  }
+  currentProps = {
+    view: 'page',
+    form: {
+      state: {
+        status: 'ready',
+        revision: 7,
+        writable: true,
+        value: {
+          secret: '',
+          aliases: [{ name: 'wechat-pf', bot: 'wx_main', target: 'wx_pf' }],
+        },
+      },
+      async mutate(ops, revision) {
+        mutateCalls.push({ ops, revision })
+        return true
+      },
+    },
+    t,
+  }
+
+  await withGlobalFetch(async (url, init = {}) => {
+    fetchCalls.push({ url, init })
+    if (url === '/api/dsh-im-push/chats') return jsonResponse(200, chatPayload)
+    if (url === '/api/dsh-im-push/test') {
+      return jsonResponse(200, {
+        status: 'confirmed',
+        sent: true,
+        botId: 'wx_main',
+        targetId: 'wx_pf',
+        alias: 'wechat-pf',
+      })
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  }, async () => {
+    const tree = await settle(node => {
+      const text = JSON.stringify(node)
+      return text.includes('mx_broken') && text.includes(t('noBotTargets'))
+    })
+    const text = JSON.stringify(tree)
+    assert.equal(fetchCalls[0].url, '/api/dsh-im-push/chats')
+    assert.equal(fetchCalls[0].init.credentials, 'same-origin')
+
+    const sections = collect(tree).filter(node => node.type === 'section')
+    // Known channels use the canonical category order; unknown channels go last.
+    assert.deepEqual(sections.map(section => section.props['data-channel']), [
+      'weixin', 'feishu', 'telegram', 'discord', 'matrix', 'line',
+    ])
+    const sectionLabels = sections.map(section =>
+      collect(section).find(node => node.type === 'strong').children[0])
+    assert.deepEqual(sectionLabels, ['WeChat', 'Feishu', 'Telegram', 'Discord', 'Matrix', 'line'])
+    for (const botId of ['wx_main', 'fs_alert', 'tg_ops', 'dc_quiet', 'mx_broken', 'line_custom']) {
+      assert.ok(text.includes(botId), botId)
+    }
+    assert.ok(text.includes(t('noBotTargets')))
+    assert.ok(text.includes('matrix offline'))
+
+    // All targets receive editable alias inputs; saved aliases are restored.
+    let nodes = collect(tree)
+    const aliasInputs = nodes.filter(node => node.type === 'input' && node.props['data-alias-for'])
+    assert.equal(aliasInputs.length, 3)
+    assert.equal(aliasInputs.find(input => input.props['data-alias-for'] === 'wx_pf').props.value, 'wechat-pf')
+    assert.equal(aliasInputs.find(input => input.props['data-alias-for'] === 'fs_grp').props.value, 'target-fs_grp')
+    assert.equal(aliasInputs.find(input => input.props['data-alias-for'] === 'tg_ops').props.value, 'target-tg_ops')
+
+    // Editing and saving writes all aliases across channels.
+    aliasInputs.find(input => input.props['data-alias-for'] === 'fs_grp')
+      .props.onChange({ target: { value: 'feishu-ops' } })
+    nodes = collect(renderTree())
+    nodes.find(node => node.type === 'button' && node.props.children === en.saveAliases).props.onClick()
+    await settle(() => mutateCalls.length > 0)
+    assert.equal(mutateCalls.length, 1)
+    assert.equal(mutateCalls[0].revision, 7)
+    assert.equal(mutateCalls[0].ops.length, 1)
+    assert.equal(mutateCalls[0].ops[0].op, 'set')
+    assert.equal(mutateCalls[0].ops[0].path.join('/'), 'aliases')
+    const saved = mutateCalls[0].ops[0].value
+    assert.equal(saved.length, 3)
+    assert.ok(saved.some(item => item.name === 'wechat-pf' && item.bot === 'wx_main' && item.target === 'wx_pf'))
+    assert.ok(saved.some(item => item.name === 'feishu-ops' && item.bot === 'fs_alert' && item.target === 'fs_grp'))
+    assert.ok(saved.some(item => item.name === 'target-tg_ops' && item.bot === 'tg_ops' && item.target === 'tg_ops'))
+
+    // Per-row test button keeps using the saved alias flow.
+    nodes = collect(renderTree())
+    const wxRow = nodes.find(node => node.type === 'div' && node.props['data-target-id'] === 'wx_pf')
+    assert.ok(wxRow)
+    const testButton = collect(wxRow).find(node => node.type === 'button')
+    testButton.props.onClick()
+    await settle(() => fetchCalls.some(call => call.url === '/api/dsh-im-push/test'))
+    const testCall = fetchCalls.find(call => call.url === '/api/dsh-im-push/test')
+    assert.equal(testCall.init.method, 'POST')
+    assert.equal(testCall.init.credentials, 'same-origin')
+    assert.deepEqual(JSON.parse(testCall.init.body), { alias: 'wechat-pf' })
+  })
 }
 
 console.log('smoke: all assertions passed')
